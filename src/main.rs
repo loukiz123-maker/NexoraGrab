@@ -24,6 +24,7 @@ use gtk4::prelude::*;
 use gtk4::{gio, glib, Application, ApplicationWindow};
 
 const APP_ID: &str = "io.github.loukiz123maker.NexoraGrab";
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ---------------------------------------------------------------------------
 // Состояние приложения (живёт в UI-потоке)
@@ -75,6 +76,7 @@ struct State {
     playlist_checks: Vec<gtk4::CheckButton>,
     initial_url: Option<String>,
     updating: bool,
+    checking_update: bool,
     probing: bool,
     deps_known: bool,
     ytdlp: Option<String>,
@@ -100,10 +102,13 @@ struct Ui {
     playlist_list: gtk4::ListBox,
     playlist_dropdown: gtk4::DropDown,
     playlist_download_btn: gtk4::Button,
+    playlist_from_spin: gtk4::SpinButton,
+    playlist_to_spin: gtk4::SpinButton,
     status_label: gtk4::Label,
     deps_label: gtk4::Label,
     deps_hint: gtk4::Label,
     update_btn: gtk4::Button,
+    app_update_btn: gtk4::Button,
     tasks_box: gtk4::ListBox,
     concurrency_spin: gtk4::SpinButton,
     tx: mpsc::Sender<Msg>,
@@ -120,6 +125,9 @@ enum Msg {
     },
     YtdlpUpdateDone {
         result: Result<String, String>,
+    },
+    AppUpdateChecked {
+        result: Result<Option<String>, String>,
     },
     Progress {
         id: u64,
@@ -236,6 +244,7 @@ fn refresh_controls(state: &State, ui: &Ui) {
     ui.playlist_download_btn
         .set_sensitive(deps_ready && !state.probing && playlist_ready);
     ui.update_btn.set_sensitive(deps_ready && !state.updating);
+    ui.app_update_btn.set_sensitive(!state.checking_update);
 }
 
 /// Текст строки зависимостей и подсказки (по версии yt-dlp и наличию FFmpeg).
@@ -623,6 +632,22 @@ fn set_playlist_dropdown(ui: &Ui, options: &[yt::FormatOption]) {
     ui.playlist_dropdown.set_selected(0);
 }
 
+/// Отмечает диапазон записей плейлиста (1-based, включительно;
+/// граница за пределами списка обрезается, порядок не важен).
+fn apply_range(flags: &mut [bool], from_1based: usize, to_1based: usize) {
+    if flags.is_empty() {
+        return;
+    }
+    let mut a = from_1based.clamp(1, flags.len());
+    let mut b = to_1based.clamp(1, flags.len());
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    for flag in flags.iter_mut().take(b).skip(a - 1) {
+        *flag = true;
+    }
+}
+
 fn rebuild_playlist_rows(state: &SharedState, ui: &Rc<Ui>) {
     let mut st = state.borrow_mut();
     while let Some(child) = ui.playlist_list.first_child() {
@@ -644,6 +669,12 @@ fn rebuild_playlist_rows(state: &SharedState, ui: &Rc<Ui>) {
         ui.playlist_list.append(&row);
         st.playlist_checks.push(check);
     }
+
+    let upper = (st.playlist_checks.len() as f64).max(1.0);
+    ui.playlist_from_spin.adjustment().set_upper(upper);
+    ui.playlist_to_spin.adjustment().set_upper(upper);
+    ui.playlist_from_spin.set_value(1.0);
+    ui.playlist_to_spin.set_value(upper);
 }
 
 /// Добавляет одну задачу в очередь (общий путь для одиночного видео и плейлиста).
@@ -829,6 +860,35 @@ fn handle_msg(state: &SharedState, ui: &Rc<Ui>, msg: Msg) {
                     set_status(
                         ui,
                         &format!("yt-dlp обновлён до версии {version}."),
+                        StatusKind::Ok,
+                    );
+                }
+                Err(message) => {
+                    set_status(ui, &message, StatusKind::Error);
+                }
+            }
+            refresh_controls(&state.borrow(), ui);
+        }
+        Msg::AppUpdateChecked { result } => {
+            {
+                let mut st = state.borrow_mut();
+                st.checking_update = false;
+            }
+            match result {
+                Ok(Some(tag)) => {
+                    set_status(
+                        ui,
+                        &format!(
+                            "Доступна новая версия NexoraGrab {tag} (установлена {CURRENT_VERSION}). Открываю страницу релиза…"
+                        ),
+                        StatusKind::Ok,
+                    );
+                    open_with_xdg(Path::new(yt::RELEASES_PAGE_URL));
+                }
+                Ok(None) => {
+                    set_status(
+                        ui,
+                        &format!("Установлена актуальная версия NexoraGrab {CURRENT_VERSION}."),
                         StatusKind::Ok,
                     );
                 }
@@ -1153,6 +1213,29 @@ fn build_ui(app: &Application, initial_url: Option<String>) {
     playlist_panel.append(&playlist_scroll);
     playlist_panel.append(&playlist_row);
 
+    // Быстрый выбор записей плейлиста: все / ничего / диапазон.
+    let playlist_all_btn = gtk4::Button::with_label("Выбрать все");
+    let playlist_none_btn = gtk4::Button::with_label("Снять все");
+    let from_label = gtk4::Label::new(Some("с"));
+    let from_adj = gtk4::Adjustment::new(1.0, 1.0, 1.0, 1.0, 1.0, 0.0);
+    let playlist_from_spin = gtk4::SpinButton::new(Some(&from_adj), 0.0, 0);
+    let to_label = gtk4::Label::new(Some("по"));
+    let to_adj = gtk4::Adjustment::new(1.0, 1.0, 1.0, 1.0, 1.0, 0.0);
+    let playlist_to_spin = gtk4::SpinButton::new(Some(&to_adj), 0.0, 0);
+    let playlist_range_btn = gtk4::Button::with_label("Выбрать диапазон");
+    let range_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    range_row.append(&playlist_all_btn);
+    range_row.append(&playlist_none_btn);
+    range_row.append(&from_label);
+    range_row.append(&playlist_from_spin);
+    range_row.append(&to_label);
+    range_row.append(&playlist_to_spin);
+    range_row.append(&playlist_range_btn);
+    playlist_panel.append(&range_row);
+
     // Строка зависимостей с кнопкой обновления yt-dlp.
     let update_btn = gtk4::Button::with_label("Обновить yt-dlp");
     update_btn.set_tooltip_text(Some(
@@ -1165,6 +1248,11 @@ fn build_ui(app: &Application, initial_url: Option<String>) {
         .build();
     deps_row.append(&deps_label);
     deps_row.append(&update_btn);
+    let app_update_btn = gtk4::Button::with_label("Обновления NexoraGrab");
+    app_update_btn.set_tooltip_text(Some(
+        "Проверить на GitHub, нет ли новой версии NexoraGrab",
+    ));
+    deps_row.append(&app_update_btn);
 
     let tasks_heading = gtk4::Label::builder()
         .label("Очередь загрузок")
@@ -1225,6 +1313,7 @@ fn build_ui(app: &Application, initial_url: Option<String>) {
         playlist_checks: Vec::new(),
         initial_url: initial_url.clone(),
         updating: false,
+        checking_update: false,
         probing: false,
         deps_known: false,
         ytdlp: None,
@@ -1248,10 +1337,13 @@ fn build_ui(app: &Application, initial_url: Option<String>) {
         playlist_list,
         playlist_dropdown,
         playlist_download_btn,
+        playlist_from_spin,
+        playlist_to_spin,
         status_label,
         deps_label,
         deps_hint,
         update_btn,
+        app_update_btn,
         tasks_box,
         concurrency_spin,
         tx,
@@ -1368,6 +1460,37 @@ fn build_ui(app: &Application, initial_url: Option<String>) {
             enqueue_playlist_download(&state_c, &ui_c);
         });
     }
+    // Быстрый выбор записей плейлиста.
+    {
+        let state_c = state.clone();
+        playlist_all_btn.connect_clicked(move |_| {
+            for check in state_c.borrow().playlist_checks.iter() {
+                check.set_active(true);
+            }
+        });
+    }
+    {
+        let state_c = state.clone();
+        playlist_none_btn.connect_clicked(move |_| {
+            for check in state_c.borrow().playlist_checks.iter() {
+                check.set_active(false);
+            }
+        });
+    }
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        playlist_range_btn.connect_clicked(move |_| {
+            let from = ui_c.playlist_from_spin.value() as usize;
+            let to = ui_c.playlist_to_spin.value() as usize;
+            let checks = state_c.borrow().playlist_checks.clone();
+            let mut flags: Vec<bool> = checks.iter().map(|c| c.is_active()).collect();
+            apply_range(&mut flags, from, to);
+            for (check, flag) in checks.iter().zip(flags.iter()) {
+                check.set_active(*flag);
+            }
+        });
+    }
     // Кнопка «Обновить yt-dlp».
     {
         let state_c = state.clone();
@@ -1403,6 +1526,31 @@ fn build_ui(app: &Application, initial_url: Option<String>) {
             std::thread::spawn(move || {
                 let result = yt::update_ytdlp(&ytdlp);
                 let _ = tx.send(Msg::YtdlpUpdateDone { result });
+            });
+        });
+    }
+    // Кнопка «Обновления NexoraGrab».
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        ui.app_update_btn.connect_clicked(move |_| {
+            {
+                let mut st = state_c.borrow_mut();
+                if st.checking_update {
+                    return;
+                }
+                st.checking_update = true;
+            }
+            set_status(
+                &ui_c,
+                "Проверяем обновления NexoraGrab на GitHub…",
+                StatusKind::Info,
+            );
+            refresh_controls(&state_c.borrow(), &ui_c);
+            let tx = ui_c.tx.clone();
+            std::thread::spawn(move || {
+                let result = yt::check_for_update(CURRENT_VERSION);
+                let _ = tx.send(Msg::AppUpdateChecked { result });
             });
         });
     }
@@ -1570,4 +1718,29 @@ fn main() -> glib::ExitCode {
         build_ui(app, initial_url.clone());
     });
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_range;
+
+    #[test]
+    fn range_selection_marks_inclusive_bounds() {
+        let mut flags = vec![false; 5];
+        apply_range(&mut flags, 2, 4);
+        assert_eq!(flags, vec![false, true, true, true, false]);
+    }
+
+    #[test]
+    fn range_selection_swaps_and_clamps() {
+        let mut flags = vec![false; 3];
+        apply_range(&mut flags, 9, 2);
+        assert_eq!(flags, vec![false, true, true]);
+        let mut flags2 = vec![false; 4];
+        apply_range(&mut flags2, 0, 100);
+        assert_eq!(flags2, vec![true, true, true, true]);
+        let mut empty: Vec<bool> = Vec::new();
+        apply_range(&mut empty, 1, 5);
+        assert!(empty.is_empty());
+    }
 }

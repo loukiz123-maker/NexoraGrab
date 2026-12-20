@@ -617,6 +617,80 @@ pub fn update_ytdlp(ytdlp: &str) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Проверка обновлений NexoraGrab (GitHub Releases)
+// ---------------------------------------------------------------------------
+
+pub const RELEASES_LATEST_URL: &str =
+    "https://api.github.com/repos/loukiz123-maker/NexoraGrab/releases/latest";
+pub const RELEASES_PAGE_URL: &str =
+    "https://github.com/loukiz123-maker/NexoraGrab/releases/latest";
+
+/// Достаёт tag_name из JSON ответа GitHub API (releases/latest).
+pub fn parse_latest_release_tag(json_text: &str) -> Option<String> {
+    let value = json::parse_first(json_text).ok()?;
+    let tag = value.get("tag_name")?.as_str()?.trim().to_string();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag)
+    }
+}
+
+fn version_parts(v: &str) -> Vec<u64> {
+    let cleaned = v.trim().trim_start_matches('v');
+    cleaned
+        .split(|c: char| c == '.' || c == '-' || c == '+')
+        .map(|part| {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().unwrap_or(0)
+        })
+        .collect()
+}
+
+/// Новее ли версия `latest` относительно `current` (v-префикс игнорируется).
+pub fn version_is_newer(latest: &str, current: &str) -> bool {
+    let a = version_parts(latest);
+    let b = version_parts(current);
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        if av != bv {
+            return av > bv;
+        }
+    }
+    false
+}
+
+/// Проверяет наличие новой версии NexoraGrab через GitHub API (нужен curl).
+/// Ok(Some(tag)) — доступна новая версия, Ok(None) — установлена актуальная.
+pub fn check_for_update(current_version: &str) -> Result<Option<String>, String> {
+    let args = vec![
+        "-fsSL".to_string(),
+        "--max-time".to_string(),
+        "20".to_string(),
+        RELEASES_LATEST_URL.to_string(),
+    ];
+    let out = run_with_timeout("curl", &args, Duration::from_secs(30)).map_err(|_| {
+        format!(
+            "Не удалось выполнить проверку (нужен curl). Последняя версия: {RELEASES_PAGE_URL}"
+        )
+    })?;
+    if !out.success {
+        return Err(format!(
+            "Не удалось получить информацию о релизе. Последняя версия: {RELEASES_PAGE_URL}"
+        ));
+    }
+    match parse_latest_release_tag(&out.stdout) {
+        Some(tag) if version_is_newer(&tag, current_version) => Ok(Some(tag)),
+        Some(_) => Ok(None),
+        None => Err(format!(
+            "GitHub вернул неожиданный ответ. Последняя версия: {RELEASES_PAGE_URL}"
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Начальная ссылка из аргумента командной строки / файла
 // ---------------------------------------------------------------------------
 
@@ -1373,6 +1447,19 @@ mod tests {
         assert!(msg.contains("pacman"));
         let msg2 = explain_update_error("ERROR: urlopen error timed out");
         assert!(msg2.contains("сетью"));
+    }
+
+    #[test]
+    fn compares_versions_and_parses_release_tag() {
+        assert!(version_is_newer("v0.2.0", "0.1.0"));
+        assert!(version_is_newer("0.1.1", "0.1.0"));
+        assert!(!version_is_newer("v0.1.0", "0.1.0"));
+        assert!(!version_is_newer("0.0.9", "0.1.0"));
+        assert!(version_is_newer("1.0", "0.9.9"));
+        let json = r#"{"tag_name":"v0.2.0","name":"Release"}"#;
+        assert_eq!(parse_latest_release_tag(json), Some("v0.2.0".to_string()));
+        assert_eq!(parse_latest_release_tag("{}"), None);
+        assert_eq!(parse_latest_release_tag("не json"), None);
     }
 
     // -- Интеграционные тесты с фейковым yt-dlp (только Unix) ---------------

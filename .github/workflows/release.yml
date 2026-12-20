@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Получить исходники
+        uses: actions/checkout@v4
+
+      - name: Системные зависимости (GTK 4)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev pkg-config
+
+      - name: Установить Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Release-сборка
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release 2>&1 | tee release.log
+
+      - name: Подготовить артефакты релиза
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          cp target/release/nexoragrab "dist/nexoragrab-${VERSION}-linux-x86_64"
+          (cd dist && sha256sum nexoragrab-* > SHA256SUMS.txt)
+          ls -lh dist
+
+      - name: Создать GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: NexoraGrab ${{ github.ref_name }}
+          body: |
+            Бинарник NexoraGrab ${{ github.ref_name }} для Linux x86_64 (Arch Linux / CachyOS, нужен системный GTK >= 4.12).
+
+            Зависимости времени выполнения: yt-dlp, ffmpeg (рекомендуется).
+            Установка: положите бинарник в PATH, иконку и .desktop — см. packaging/install.sh в исходниках или соберите из исходников: cargo build --release.
+
+            Скачивайте видео и аудио только при наличии права на загрузку и с соблюдением условий соответствующего сервиса.
+          files: |
+            dist/nexoragrab-*
+            dist/SHA256SUMS.txt
+
+      - name: Отчёт об ошибке (issue)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, re
+          p = pathlib.Path("release.log")
+          text = p.read_text(errors="replace") if p.exists() else ""
+          text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+          lines = text.splitlines()
+          picked = []
+          for i, line in enumerate(lines):
+              if line.startswith("error") or "panicked" in line or line.lstrip().startswith("-->"):
+                  picked.extend(lines[i:i+3])
+              if len(picked) > 120:
+                  break
+          body = "\n".join(picked[:120]) if picked else "\n".join(lines[-60:])
+          pathlib.Path("ci-report.md").write_text(
+              "Сборка релиза упала. Суть ошибок:\n\n```\n" + body[-6000:] + "\n```\n"
+          )
+          PYEOF
+          gh issue create \
+            --title "Release: ошибки сборки (run ${{ github.run_id }})" \
+            --body-file ci-report.md \
+            --repo "${{ github.repository }}"
