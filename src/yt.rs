@@ -1490,9 +1490,8 @@ exit 0
         let fractions_c = fractions.clone();
         let drain = std::thread::spawn(move || {
             for ev in ev_rx {
-                if let DlEvent::Progress { fraction, .. } = ev {
-                    fractions_c.lock().unwrap().push(fraction);
-                }
+                let DlEvent::Progress { fraction, .. } = ev;
+                fractions_c.lock().unwrap().push(fraction);
             }
         });
         let outcome = run_download(

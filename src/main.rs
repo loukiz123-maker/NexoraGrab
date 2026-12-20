@@ -1378,10 +1378,10 @@ fn build_ui(app: &Application, initial_url: Option<String>) {
                 if st.updating {
                     return;
                 }
-                match &st.ytdlp {
+                match st.ytdlp.clone() {
                     Some(p) => {
                         st.updating = true;
-                        p.clone()
+                        p
                     }
                     None => {
                         set_status(
