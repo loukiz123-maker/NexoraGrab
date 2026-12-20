@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use gtk4::gio::prelude::{ApplicationCommandLineExt, ApplicationExtManual, FileExt};
+use gtk4::gio::prelude::{ApplicationCommandLineExt, ApplicationExt, ApplicationExtManual, FileExt};
 use gtk4::glib::prelude::ObjectExt;
 use gtk4::prelude::*;
 use gtk4::{gio, glib, Application, ApplicationWindow};
@@ -58,6 +58,7 @@ struct RowWidgets {
     status_label: gtk4::Label,
     bar: gtk4::ProgressBar,
     open_btn: gtk4::Button,
+    resume_btn: gtk4::Button,
     folder_btn: gtk4::Button,
     cancel_btn: gtk4::Button,
     remove_btn: gtk4::Button,
@@ -89,6 +90,7 @@ struct State {
 type SharedState = Rc<RefCell<State>>;
 
 struct Ui {
+    app: Application,
     url_entry: gtk4::Entry,
     check_btn: gtk4::Button,
     download_btn: gtk4::Button,
@@ -364,6 +366,10 @@ fn sync_row(state: &State, _ui: &Ui, id: u64) {
     );
     row.open_btn.set_sensitive(task.file.is_some());
     row.open_btn.set_visible(task.status == TaskStatus::Done);
+    row.resume_btn.set_visible(matches!(
+        task.status,
+        TaskStatus::Failed | TaskStatus::Cancelled
+    ));
     row.folder_btn.set_visible(task.file.is_some() || finished);
     row.cancel_btn
         .set_visible(matches!(task.status, TaskStatus::Queued | TaskStatus::Running));
@@ -523,10 +529,11 @@ fn rebuild_rows(state: &SharedState, ui: &Rc<Ui>) {
         main_box.append(&bar);
 
         let open_btn = gtk4::Button::with_label("Открыть файл");
+        let resume_btn = gtk4::Button::with_label("Продолжить");
         let folder_btn = gtk4::Button::with_label("Папка");
         let cancel_btn = gtk4::Button::with_label("Отменить");
         let remove_btn = gtk4::Button::with_label("Убрать");
-        for b in [&open_btn, &folder_btn, &cancel_btn, &remove_btn] {
+        for b in [&open_btn, &resume_btn, &folder_btn, &cancel_btn, &remove_btn] {
             b.set_margin_start(4);
             b.set_margin_end(4);
         }
@@ -544,6 +551,48 @@ fn rebuild_rows(state: &SharedState, ui: &Rc<Ui>) {
                     .and_then(|t| t.file.clone());
                 if let Some(path) = file {
                     open_with_xdg(&path);
+                }
+            });
+        }
+        {
+            // «Продолжить»: ставит ту же загрузку заново в конец очереди;
+            // если остался .part, yt-dlp продолжит его докачивать.
+            let state_c = state.clone();
+            let ui_c = ui.clone();
+            resume_btn.connect_clicked(move |_| {
+                let spec_data = state_c
+                    .borrow()
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| {
+                        (
+                            t.title.clone(),
+                            t.spec.url.clone(),
+                            t.kind_label.clone(),
+                            t.spec.selector.clone(),
+                            t.spec.extract_mp3,
+                        )
+                    });
+                let Some((title, url, kind_label, selector, extract_mp3)) = spec_data else {
+                    return;
+                };
+                let option = yt::FormatOption {
+                    label: kind_label,
+                    selector,
+                    extract_mp3,
+                };
+                match add_task(&state_c, &title, &url, &option) {
+                    Ok(()) => {
+                        rebuild_rows(&state_c, &ui_c);
+                        scheduler(&state_c, &ui_c);
+                        set_status(
+                            &ui_c,
+                            &format!("«{title}» добавлено в очередь для продолжения."),
+                            StatusKind::Ok,
+                        );
+                    }
+                    Err(message) => set_status(&ui_c, &message, StatusKind::Error),
                 }
             });
         }
@@ -586,6 +635,7 @@ fn rebuild_rows(state: &SharedState, ui: &Rc<Ui>) {
             .orientation(gtk4::Orientation::Horizontal)
             .build();
         buttons_box.append(&open_btn);
+        buttons_box.append(&resume_btn);
         buttons_box.append(&folder_btn);
         buttons_box.append(&cancel_btn);
         buttons_box.append(&remove_btn);
@@ -610,6 +660,7 @@ fn rebuild_rows(state: &SharedState, ui: &Rc<Ui>) {
                 status_label,
                 bar,
                 open_btn,
+                resume_btn,
                 folder_btn,
                 cancel_btn,
                 remove_btn,
@@ -1017,6 +1068,13 @@ fn handle_msg(state: &SharedState, ui: &Rc<Ui>, msg: Msg) {
                         task.file = Some(file);
                         task.progress = 1.0;
                         task.message.clear();
+                        // Уведомление о завершении (нужен установленный .desktop;
+                        // при запуске из дерева сборки может молча не показываться).
+                        let title_short: String = task.title.chars().take(80).collect();
+                        let notification =
+                            gio::Notification::new("NexoraGrab — загрузка завершена");
+                        notification.set_body(Some(&title_short));
+                        ui.app.send_notification(Some("download-done"), &notification);
                     } else {
                         task.status = TaskStatus::Failed;
                         task.message = outcome.error.clone().unwrap_or_default();
@@ -1324,6 +1382,7 @@ fn build_ui(app: &Application, initial_url: Option<String>) -> ApplicationWindow
     }));
 
     let ui = Rc::new(Ui {
+        app: app.clone(),
         url_entry,
         check_btn,
         download_btn,
@@ -1553,6 +1612,25 @@ fn build_ui(app: &Application, initial_url: Option<String>) -> ApplicationWindow
                 let _ = tx.send(Msg::AppUpdateChecked { result });
             });
         });
+    }
+    // Перетаскивание ссылки текстом в окно (например, из адресной строки браузера).
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        let target =
+            gtk4::DropTarget::new(glib::types::Type::STRING, gtk4::gdk::DragAction::COPY);
+        target.connect_drop(move |_target, value, _x, _y| {
+            let Some(text) = value.get::<glib::String>() else {
+                return false;
+            };
+            let Some(url) = yt::extract_url_from_text(&text) else {
+                return false;
+            };
+            ui_c.url_entry.set_text(&url);
+            start_probe(&state_c, &ui_c);
+            true
+        });
+        window.add_controller(target);
     }
     // Выбор папки.
     {
