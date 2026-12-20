@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use gtk4::gio::prelude::FileExt;
+use gtk4::gio::prelude::{ApplicationCommandLineExt, ApplicationExtManual, FileExt};
 use gtk4::glib::prelude::ObjectExt;
 use gtk4::prelude::*;
 use gtk4::{gio, glib, Application, ApplicationWindow};
@@ -1073,7 +1073,7 @@ fn load_css() {
     }
 }
 
-fn build_ui(app: &Application, initial_url: Option<String>) {
+fn build_ui(app: &Application, initial_url: Option<String>) -> ApplicationWindow {
     let (initial_dir, initial_concurrency) = load_settings();
 
     let window = ApplicationWindow::builder()
@@ -1631,6 +1631,7 @@ fn build_ui(app: &Application, initial_url: Option<String>) {
 
     refresh_controls(&state.borrow(), &ui);
     window.present();
+    window
 }
 
 fn start_probe(state: &SharedState, ui: &Rc<Ui>) {
@@ -1707,16 +1708,45 @@ fn enqueue_download(state: &SharedState, ui: &Rc<Ui>) {
 }
 
 fn main() -> glib::ExitCode {
-    // Необязательный аргумент: ссылка или путь к файлу со ссылкой
-    // (для запуска из оболочки и пункта «открыть с помощью» в KDE).
-    let initial_url = std::env::args()
-        .nth(1)
-        .and_then(|arg| yt::resolve_initial_arg(&arg));
-    let app = Application::builder().application_id(APP_ID).build();
-    app.connect_activate(move |app| {
-        load_css();
-        build_ui(app, initial_url.clone());
-    });
+    // Необязательный аргумент командной строки: ссылка или путь к файлу
+    // со ссылкой (запуск из оболочки, пункт «открыть с помощью» в KDE).
+    // HANDLES_COMMAND_LINE обязателен: иначе GtkApplication трактует
+    // аргумент как файл для открытия и завершается с критическим сообщением.
+    let pending_url: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let window_slot: Rc<RefCell<Option<ApplicationWindow>>> = Rc::new(RefCell::new(None));
+
+    let app = Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+
+    {
+        let pending_c = pending_url.clone();
+        app.connect_command_line(move |app, command_line| {
+            let initial = command_line
+                .arguments()
+                .into_iter()
+                .nth(1)
+                .and_then(|arg| yt::resolve_initial_arg(&arg.to_string_lossy()));
+            *pending_c.borrow_mut() = initial;
+            app.activate();
+            glib::ExitCode::SUCCESS
+        });
+    }
+    {
+        let pending_c = pending_url.clone();
+        let window_c = window_slot.clone();
+        app.connect_activate(move |app| {
+            if let Some(window) = window_c.borrow().as_ref() {
+                window.present();
+                return;
+            }
+            load_css();
+            let initial_url = pending_c.borrow_mut().take();
+            let window = build_ui(app, initial_url);
+            *window_c.borrow_mut() = Some(window);
+        });
+    }
     app.run()
 }
 
