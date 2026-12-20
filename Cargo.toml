@@ -14,7 +14,9 @@ path = "src/main.rs"
 [dependencies]
 # Единственная внешняя зависимость — GTK4. Всё остальное (JSON, запуск
 # yt-dlp, очередь загрузок) реализовано на стандартной библиотеке.
-gtk4 = "0.11"
+# Фича v4_12 нужна для FileDialog (v4_10) и CssProvider::load_from_string (v4_12);
+# на CachyOS системный GTK 4.x заведомо свежее.
+gtk4 = { version = "0.11", features = ["v4_12"] }
 
 [profile.release]
 strip = true

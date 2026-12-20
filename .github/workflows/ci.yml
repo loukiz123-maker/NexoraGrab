@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Получить исходники
+        uses: actions/checkout@v4
+
+      - name: Системные зависимости (GTK 4)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev pkg-config
+
+      - name: Установить Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Юнит-тесты ядра
+        run: cargo test
+
+      - name: Release-сборка
+        run: cargo build --release
+
+      - name: Сохранить бинарник и Cargo.lock
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexoragrab-linux-x86_64
+          if-no-files-found: error
+          path: |
+            target/release/nexoragrab
+            Cargo.lock

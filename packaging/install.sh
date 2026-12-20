@@ -22,6 +22,9 @@ done
 if ! pkg-config --exists gtk4 2>/dev/null; then
     echo "Не найдены заголовки GTK 4 (pkg-config gtk4)."
     missing=1
+elif ! pkg-config --atleast-version=4.12 gtk4 2>/dev/null; then
+    echo "Требуется GTK >= 4.12 для сборки (найдена версия: $(pkg-config --modversion gtk4))."
+    missing=1
 fi
 if [ "$missing" -ne 0 ]; then
     echo
