@@ -94,6 +94,7 @@ struct Ui {
     deps_label: gtk4::Label,
     deps_hint: gtk4::Label,
     tasks_box: gtk4::ListBox,
+    concurrency_spin: gtk4::SpinButton,
     tx: mpsc::Sender<Msg>,
 }
 
@@ -326,19 +327,17 @@ fn scheduler(state: &SharedState, ui: &Rc<Ui>) {
         let msg_tx2 = ui.tx.clone();
         std::thread::spawn(move || {
             for event in ev_rx {
-                if let yt::DlEvent::Progress {
+                let yt::DlEvent::Progress {
                     fraction,
                     speed,
                     eta,
-                } = event
-                {
-                    let _ = msg_tx2.send(Msg::Progress {
-                        id,
-                        fraction,
-                        speed,
-                        eta,
-                    });
-                }
+                } = event;
+                let _ = msg_tx2.send(Msg::Progress {
+                    id,
+                    fraction,
+                    speed,
+                    eta,
+                });
             }
         });
 
@@ -935,6 +934,7 @@ fn build_ui(app: &Application) {
         deps_label,
         deps_hint,
         tasks_box,
+        concurrency_spin,
         tx,
     });
 
@@ -957,7 +957,7 @@ fn build_ui(app: &Application) {
             for msg in pending {
                 handle_msg(&state_c, &ui_c, msg);
             }
-            std::ops::ControlFlow::Continue
+            glib::ControlFlow::Continue
         });
     }
 

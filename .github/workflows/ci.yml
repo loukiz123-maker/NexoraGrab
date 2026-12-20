@@ -41,14 +41,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PYEOF'
-          import pathlib
+          import pathlib, re
           text = ""
           for name in ("release.log", "test.log"):
               p = pathlib.Path(name)
               if p.exists() and p.stat().st_size > 0:
                   text = p.read_text(errors="replace")
                   break
-          lines = text.splitlines()
+          text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+        lines = text.splitlines()
           picked = []
           for i, line in enumerate(lines):
               if line.startswith("error") or line.lstrip().startswith("-->"):

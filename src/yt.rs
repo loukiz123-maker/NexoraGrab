@@ -49,7 +49,7 @@ pub fn validate_url(raw: &str) -> Result<String, String> {
     };
     // Хост — до первого '/', '?' или '#'.
     let host_end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
+        .find(|c: char| c == '/' || c == '?' || c == '#')
         .unwrap_or(rest.len());
     let hostport = &rest[..host_end];
     // Отделяем userinfo (user:pass@), если он есть.
@@ -90,7 +90,7 @@ pub fn redact_url(text: &str) -> String {
         rest = &rest[pos + 3..];
         // Ищем '@' до первого '/', '?' или '#' — это userinfo.
         let authority_end = rest
-            .find(|c| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
             .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         match authority.rfind('@') {
