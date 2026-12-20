@@ -1,0 +1,1172 @@
+//! Ядро работы с yt-dlp: проверка ссылки, получение форматов,
+//! запуск загрузки без оболочки, очередь, прогресс, ошибки.
+//!
+//! Безопасность:
+//! - yt-dlp всегда запускается через `Command` с массивом аргументов
+//!   (без `sh -c`), а ссылка передаётся после разделителя `--`,
+//!   поэтому введённый пользователем текст не может стать опцией
+//!   или командой оболочки.
+//! - Ссылки с учётными данными маскируются перед показом в журнале.
+//! - Пароли, токены и cookies не используются и не сохраняются.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::json;
+
+// ---------------------------------------------------------------------------
+// Проверка ссылки и маскировка секретов
+// ---------------------------------------------------------------------------
+
+/// Проверяет пользовательскую ссылку: только http/https, без пробелов
+/// и управляющих символов. Возвращает очищенную строку.
+pub fn validate_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("Вставьте ссылку на видео или аудио.".to_string());
+    }
+    if url.len() > 4096 {
+        return Err("Ссылка слишком длинная.".to_string());
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "В ссылке есть пробелы или недопустимые символы. Скопируйте ссылку целиком ещё раз."
+                .to_string(),
+        );
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &url["https://".len()..]
+    } else if lower.starts_with("http://") {
+        &url["http://".len()..]
+    } else {
+        return Err("Поддерживаются только ссылки, начинающиеся с http:// или https://".to_string());
+    };
+    // Хост — до первого '/', '?' или '#'.
+    let host_end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
+    let hostport = &rest[..host_end];
+    // Отделяем userinfo (user:pass@), если он есть.
+    let hostport = match hostport.rfind('@') {
+        Some(at) => &hostport[at + 1..],
+        None => hostport,
+    };
+    let host = match hostport.find(':') {
+        Some(colon) => {
+            let port = &hostport[colon + 1..];
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return Err("Некорректный порт в ссылке.".to_string());
+            }
+            &hostport[..colon]
+        }
+        None => hostport,
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        return Err("Некорректный адрес сайта в ссылке.".to_string());
+    }
+    if !host.contains('.') && host != "localhost" {
+        return Err("Некорректный адрес сайта в ссылке.".to_string());
+    }
+    Ok(url.to_string())
+}
+
+/// Маскирует учётные данные в ссылке: `https://user:pass@host/…` → `https://***@host/…`.
+/// Используется перед показом ссылки или строк yt-dlp в интерфейсе.
+pub fn redact_url(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        out.push_str(&rest[..pos + 3]);
+        rest = &rest[pos + 3..];
+        // Ищем '@' до первого '/', '?' или '#' — это userinfo.
+        let authority_end = rest
+            .find(|c| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("***@");
+                out.push_str(&authority[at + 1..]);
+                rest = &rest[authority_end..];
+            }
+            None => {
+                out.push_str(authority);
+                rest = &rest[authority_end..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Имена файлов
+// ---------------------------------------------------------------------------
+
+/// Превращает название видео в безопасное имя файла (без пути).
+pub fn sanitize_stem(title: &str) -> String {
+    let mut out = String::new();
+    let mut last_was_space = false;
+    for ch in title.chars() {
+        let forbidden = matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' | '\t')
+            || ch.is_control();
+        if forbidden {
+            if !out.is_empty() && !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        if ch == ' ' {
+            if !out.is_empty() && !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        out.push(ch);
+        last_was_space = false;
+    }
+    let mut cleaned = out.trim().trim_end_matches(['.', ' ']).trim_start_matches('.').to_string();
+    // Ограничиваем длину по символам, чтобы не резать UTF-8.
+    if cleaned.chars().count() > 100 {
+        cleaned = cleaned.chars().take(100).collect::<String>().trim_end().to_string();
+    }
+    if cleaned.is_empty() {
+        "download".to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[derive(PartialEq, Debug, Clone, Copy)]
+enum StemState {
+    Free,
+    CompletedExists,
+    PartialOnly,
+}
+
+fn stem_state(dir: &Path, stem: &str) -> StemState {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return StemState::Free,
+    };
+    let mut partial = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(stem) else {
+            continue;
+        };
+        if !rest.starts_with('.') {
+            continue;
+        }
+        // rest = ".mp4", ".mp4.part", ".ytdl", ".temp.mp4" и т.п.
+        if rest == ".ytdl" || rest.contains(".part") || rest.starts_with(".temp.") {
+            partial = true;
+        } else {
+            return StemState::CompletedExists;
+        }
+    }
+    if partial {
+        StemState::PartialOnly
+    } else {
+        StemState::Free
+    }
+}
+
+/// Подбирает имя базового файла, которое не перезапишет существующий
+/// готовый файл. Если есть только частичная загрузка (.part) от прошлой
+/// попытки — переиспользует то же имя, чтобы yt-dlp мог продолжить её.
+pub fn unique_stem(dir: &Path, title: &str) -> String {
+    let base = sanitize_stem(title);
+    let mut candidate = base.clone();
+    let mut n = 2u32;
+    loop {
+        match stem_state(dir, &candidate) {
+            StemState::CompletedExists => {
+                candidate = format!("{base} ({n})");
+                n += 1;
+            }
+            StemState::Free | StemState::PartialOnly => return candidate,
+        }
+    }
+}
+
+/// Файлы частичной загрузки для данного базового имени (.part, .ytdl).
+pub fn find_partial_files(dir: &Path, stem: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = name.strip_prefix(stem) {
+                if rest.starts_with('.')
+                    && (rest == ".ytdl" || rest.contains(".part") || rest.starts_with(".temp."))
+                {
+                    out.push(entry.path());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Готовый файл после успешной загрузки: сначала подсказки из вывода
+/// yt-dlp (Merging/ExtractAudio), затем поиск по папке по префиксу.
+pub fn find_final_file(dir: &Path, stem: &str, hints: &[PathBuf]) -> Option<PathBuf> {
+    for hint in hints.iter().rev() {
+        let name = hint.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !name.ends_with(".part") && hint.is_file() {
+            return Some(hint.clone());
+        }
+    }
+    let mut best: Option<(u64, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix(stem) else { continue };
+            if !rest.starts_with('.')
+                || rest == ".ytdl"
+                || rest.contains(".part")
+                || rest.starts_with(".temp.")
+            {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+            match &best {
+                Some((best_size, _)) if *best_size >= size => {}
+                _ => best = Some((size, path)),
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+// ---------------------------------------------------------------------------
+// Человекочитаемые величины
+// ---------------------------------------------------------------------------
+
+pub fn human_size(bytes: f64) -> String {
+    const UNITS: [&str; 5] = ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ"];
+    let mut value = bytes.max(0.0);
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", value as i64, UNITS[unit])
+    } else if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit]).replace(".0 ", " ")
+    }
+}
+
+pub fn format_duration(secs: f64) -> String {
+    let total = secs.max(0.0) as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Проверка источника (probe)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct FormatInfo {
+    pub format_id: String,
+    pub ext: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub vcodec: String,
+    pub acodec: String,
+    pub tbr: Option<f64>,
+    pub abr: Option<f64>,
+    pub filesize: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeInfo {
+    pub title: String,
+    pub uploader: Option<String>,
+    pub duration: Option<f64>,
+    pub formats: Vec<FormatInfo>,
+    pub url: String,
+}
+
+pub fn probe_args(url: &str) -> Vec<String> {
+    vec![
+        "--dump-single-json".to_string(),
+        "--no-playlist".to_string(),
+        "--no-warnings".to_string(),
+        "--".to_string(),
+        url.to_string(),
+    ]
+}
+
+fn json_str(v: &json::Value, key: &str) -> Option<String> {
+    v.get(key).and_then(json::Value::as_str).map(|s| s.to_string())
+}
+
+fn json_num(v: &json::Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(json::Value::as_f64)
+}
+
+fn parse_format(v: &json::Value) -> Option<FormatInfo> {
+    let format_id = v.get("format_id")?.as_id_string()?;
+    Some(FormatInfo {
+        format_id,
+        ext: json_str(v, "ext").unwrap_or_default(),
+        width: json_num(v, "width").map(|n| n as i64),
+        height: json_num(v, "height").map(|n| n as i64),
+        vcodec: json_str(v, "vcodec").unwrap_or_default(),
+        acodec: json_str(v, "acodec").unwrap_or_default(),
+        tbr: json_num(v, "tbr"),
+        abr: json_num(v, "abr"),
+        filesize: json_num(v, "filesize").or_else(|| json_num(v, "filesize_approx")),
+    })
+}
+
+/// Получает информацию о видео/аудио через `yt-dlp --dump-single-json`.
+/// Блокирующая операция — вызывайте в отдельном потоке.
+pub fn probe(ytdlp: &str, url: &str) -> Result<ProbeInfo, String> {
+    let validated = validate_url(url)?;
+    let args = probe_args(&validated);
+    let out = run_with_timeout(ytdlp, &args, Duration::from_secs(90))?;
+    if !out.success {
+        let tail = format!("{}\n{}", out.stderr, out.stdout);
+        return Err(explain_error(&tail));
+    }
+    let value = json::parse_first(&out.stdout)
+        .map_err(|e| format!("yt-dlp вернул непонятный ответ: {e}"))?;
+    let title = json_str(&value, "title")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Без названия".to_string());
+    let uploader = json_str(&value, "uploader")
+        .or_else(|| json_str(&value, "channel"))
+        .filter(|s| !s.trim().is_empty());
+    let formats = value
+        .get("formats")
+        .and_then(json::Value::as_arr)
+        .map(|arr| arr.iter().filter_map(parse_format).collect())
+        .unwrap_or_default();
+    Ok(ProbeInfo {
+        title,
+        uploader,
+        duration: json_num(&value, "duration"),
+        formats,
+        url: validated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Выбор формата
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct FormatOption {
+    /// Подпись для интерфейса.
+    pub label: String,
+    /// Значение для аргумента `-f` yt-dlp.
+    pub selector: String,
+    /// Извлекать аудио и конвертировать в MP3 (требуется FFmpeg).
+    pub extract_mp3: bool,
+}
+
+fn has_video(f: &FormatInfo) -> bool {
+    !f.vcodec.is_empty() && f.vcodec != "none"
+}
+
+fn has_audio(f: &FormatInfo) -> bool {
+    !f.acodec.is_empty() && f.acodec != "none"
+}
+
+fn video_score(f: &FormatInfo) -> (f64, f64, i64) {
+    let tbr = f.tbr.unwrap_or(0.0);
+    let size = f.filesize.unwrap_or(0.0);
+    let mp4_bonus = if f.ext == "mp4" { 1 } else { 0 };
+    (tbr + size / 1_000_000.0, size, mp4_bonus)
+}
+
+/// Строит список доступных вариантов загрузки на основе реальных
+/// форматов источника. MP3-конвертация предлагается только если
+/// установлен FFmpeg.
+pub fn build_options(formats: &[FormatInfo], has_ffmpeg: bool) -> Vec<FormatOption> {
+    let mut options = Vec::new();
+    options.push(FormatOption {
+        label: "Лучшее доступное (видео + аудио)".to_string(),
+        selector: "bv*+ba/best".to_string(),
+        extract_mp3: false,
+    });
+
+    // Видео: лучший поток на каждую высоту.
+    let mut by_height: BTreeMap<i64, &FormatInfo> = BTreeMap::new();
+    for f in formats.iter().filter(|f| has_video(f)) {
+        let Some(h) = f.height else { continue };
+        if h <= 0 {
+            continue;
+        }
+        match by_height.get(&h) {
+            Some(current) if video_score(current) >= video_score(f) => {}
+            _ => {
+                by_height.insert(h, f);
+            }
+        }
+    }
+    for (h, f) in by_height.iter().rev() {
+        let size_part = match f.filesize {
+            Some(s) => format!(" · ~{}", human_size(s)),
+            None => String::new(),
+        };
+        let selector = if has_audio(f) {
+            f.format_id.clone()
+        } else {
+            format!("{}+ba", f.format_id)
+        };
+        options.push(FormatOption {
+            label: format!("Видео {h}p · {}{size_part}", f.ext),
+            selector,
+            extract_mp3: false,
+        });
+    }
+
+    // Аудио: лучший отдельный аудиопоток как есть.
+    let best_audio = formats
+        .iter()
+        .filter(|f| has_audio(f) && !has_video(f))
+        .max_by(|a, b| {
+            let ka = (a.abr.unwrap_or(0.0), a.filesize.unwrap_or(0.0));
+            let kb = (b.abr.unwrap_or(0.0), b.filesize.unwrap_or(0.0));
+            ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+        });
+    if let Some(f) = best_audio {
+        let bitrate = match f.abr.or(f.tbr) {
+            Some(b) => format!(" · {} кбит/с", b.round() as i64),
+            None => String::new(),
+        };
+        let size_part = match f.filesize {
+            Some(s) => format!(" · ~{}", human_size(s)),
+            None => String::new(),
+        };
+        options.push(FormatOption {
+            label: format!("Аудио (лучшее) · {}{bitrate}{size_part}", f.ext),
+            selector: f.format_id.clone(),
+            extract_mp3: false,
+        });
+    }
+
+    // MP3: только при наличии FFmpeg; иначе открыто говорим, что нужно.
+    if has_ffmpeg {
+        options.push(FormatOption {
+            label: "Аудио MP3 (конвертация через FFmpeg)".to_string(),
+            selector: "ba".to_string(),
+            extract_mp3: true,
+        });
+    }
+
+    options
+}
+
+// ---------------------------------------------------------------------------
+// Загрузка
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct DownloadSpec {
+    pub ytdlp: String,
+    pub url: String,
+    pub dir: PathBuf,
+    pub stem: String,
+    pub selector: String,
+    pub extract_mp3: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum DlEvent {
+    Progress {
+        /// 0.0..=1.0, либо -1.0 если общий размер неизвестен.
+        fraction: f64,
+        speed: String,
+        eta: String,
+    },
+}
+
+#[derive(Debug)]
+pub struct DlOutcome {
+    pub file: Option<PathBuf>,
+    pub error: Option<String>,
+    pub cancelled: bool,
+    pub note: String,
+}
+
+/// Аргументы скачивания. Чистая функция — тестируется без запуска процессов.
+pub fn build_download_args(spec: &DownloadSpec) -> Vec<String> {
+    let template = spec
+        .dir
+        .join(format!("{}.%(ext)s", spec.stem))
+        .to_string_lossy()
+        .into_owned();
+    let mut args = vec![
+        "--newline".to_string(),
+        "--no-playlist".to_string(),
+        "--no-overwrites".to_string(),
+        "--no-warnings".to_string(),
+        "-f".to_string(),
+        spec.selector.clone(),
+        "-o".to_string(),
+        template,
+    ];
+    if spec.extract_mp3 {
+        args.push("--extract-audio".to_string());
+        args.push("--audio-format".to_string());
+        args.push("mp3".to_string());
+    }
+    args.push("--".to_string());
+    args.push(spec.url.clone());
+    args
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgressUpdate {
+    pub fraction: f64,
+    pub speed: String,
+    pub eta: String,
+}
+
+/// Разбирает строку прогресса yt-dlp (вывод с `--newline`):
+/// `[download]  45.2% of  25.00MiB at  1.25MiB/s ETA 00:07`.
+pub fn parse_progress_line(line: &str) -> Option<ProgressUpdate> {
+    if !line.contains("[download]") {
+        return None;
+    }
+    let speed = extract_after_at(line);
+    let eta = extract_eta(line);
+    if let Some(pct_pos) = line.find('%') {
+        let before = &line[..pct_pos];
+        let token = before.split_whitespace().last()?;
+        let pct: f64 = token.parse().ok()?;
+        return Some(ProgressUpdate {
+            fraction: (pct / 100.0).clamp(0.0, 1.0),
+            speed,
+            eta,
+        });
+    }
+    // Без процента (неизвестный общий размер): "[download] 1.23MiB at 1.0MiB/s"
+    if line.contains(" at ") && speed.ends_with("/s") {
+        return Some(ProgressUpdate {
+            fraction: -1.0,
+            speed,
+            eta,
+        });
+    }
+    None
+}
+
+fn extract_after_at(line: &str) -> String {
+    match line.split(" at ").nth(1) {
+        Some(rest) => rest.split_whitespace().next().unwrap_or("").to_string(),
+        None => String::new(),
+    }
+}
+
+fn extract_eta(line: &str) -> String {
+    match line.split("ETA ").nth(1) {
+        Some(rest) => rest.split_whitespace().next().unwrap_or("").to_string(),
+        None => String::new(),
+    }
+}
+
+/// Достаёт путь готового файла из строк yt-dlp о слиянии/конвертации.
+pub fn parse_destination_line(line: &str) -> Option<PathBuf> {
+    if let Some(pos) = line.find("Merging formats into \"") {
+        let rest = &line[pos + "Merging formats into \"".len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(PathBuf::from(&rest[..end]));
+        }
+        return None;
+    }
+    if line.contains("[ExtractAudio]") || line.contains("[download]") {
+        if let Some(pos) = line.find("Destination:") {
+            let rest = line[pos + "Destination:".len()..].trim().trim_matches('"');
+            if !rest.is_empty() {
+                return Some(PathBuf::from(rest));
+            }
+        }
+    }
+    None
+}
+
+/// Понятное объяснение ошибки yt-dlp на русском. Вход — хвост
+/// объединённого вывода (stderr + stdout).
+pub fn explain_error(tail: &str) -> String {
+    let lower = tail.to_ascii_lowercase();
+    let has = |needle: &str| lower.contains(needle);
+
+    if has("has already been downloaded and skipped") {
+        return "Файл с таким именем уже существует в выбранной папке и не был перезаписан. \
+                Выберите другую папку или переименуйте существующий файл."
+            .to_string();
+    }
+    if has("unsupported url") {
+        return "Этот сервис не поддерживается yt-dlp или ссылка ведёт не на видео/аудио."
+            .to_string();
+    }
+    if has("private video") || has("sign in to confirm") || has("login required") || has("please sign in") {
+        return "Видео приватное или для просмотра требуется вход в аккаунт. \
+                NexoraGrab не использует пароли и cookies."
+            .to_string();
+    }
+    if has("video unavailable") || has("this video is unavailable") || has("video removed") {
+        return "Видео недоступно: оно удалено, приватно или ограничено для вашего региона."
+            .to_string();
+    }
+    if has("drm") {
+        return "Похоже, у этого контента есть DRM-защита. NexoraGrab не обходит DRM и защиты доступа."
+            .to_string();
+    }
+    if has("ffmpeg") && (has("not found") || has("not recognized") || has("postprocessor") || has("merger")) {
+        return "Для объединения видео и звука (или конвертации) нужен FFmpeg. \
+                Установка на CachyOS: sudo pacman -S ffmpeg"
+            .to_string();
+    }
+    if has("http error 403") || has("403: forbidden") || has("forbidden") {
+        return "Сервер запретил доступ (403). Попробуйте позже или другую ссылку."
+            .to_string();
+    }
+    if has("http error 404") || has("404: not found") {
+        return "Материал не найден на сервере (404).".to_string();
+    }
+    if has("no video formats found") || has("no formats found") || has("requested format is not available") {
+        return "yt-dlp не нашёл доступных форматов для этой ссылки. \
+                Попробуйте вариант «Лучшее доступное»."
+            .to_string();
+    }
+    if has("urlopen error")
+        || has("connectionerror")
+        || has("timed out")
+        || has("timeout")
+        || has("name or service not known")
+        || has("network")
+        || has("temporary failure")
+    {
+        return "Проблема с сетью: не удалось получить материал. Проверьте интернет-соединение и попробуйте снова."
+            .to_string();
+    }
+
+    // Запасной вариант: последняя содержательная строка вывода.
+    let last = tail
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .unwrap_or("неизвестная ошибка");
+    let cleaned = redact_url(last);
+    let truncated: String = if cleaned.chars().count() > 240 {
+        format!("{}…", cleaned.chars().take(240).collect::<String>())
+    } else {
+        cleaned
+    };
+    format!("yt-dlp сообщил: {truncated}")
+}
+
+fn partial_note(dir: &Path, stem: &str, prefix: &str) -> String {
+    let partials = find_partial_files(dir, stem);
+    if partials.is_empty() {
+        format!("{prefix} Частичный файл не найден — временные файлы, возможно, уже удалены.")
+    } else {
+        let names: Vec<String> = partials
+            .iter()
+            .take(3)
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
+            })
+            .collect();
+        format!(
+            "{prefix} Частичный файл оставлен на диске и не удаляется автоматически: {}. \
+             Его можно удалить вручную в папке загрузок.",
+            names.join(", ")
+        )
+    }
+}
+
+/// Выполняет одну загрузку в текущем (рабочем) потоке.
+/// `slot` — общий доступ к процессу для отмены с UI-потока.
+/// События прогресса отправляются в канал неблокирующе.
+pub fn run_download(
+    spec: &DownloadSpec,
+    cancel: Arc<AtomicBool>,
+    events: mpsc::Sender<DlEvent>,
+    slot: Arc<Mutex<Option<Child>>>,
+) -> DlOutcome {
+    let args = build_download_args(spec);
+    let mut child = match Command::new(&spec.ytdlp)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return DlOutcome {
+                file: None,
+                error: Some(format!(
+                    "Не удалось запустить yt-dlp ({}) : {e}. Проверьте, что пакет установлен: sudo pacman -S yt-dlp",
+                    spec.ytdlp
+                )),
+                cancelled: false,
+                note: String::new(),
+            }
+        }
+    };
+
+    let mut stdout = child.stdout.take().expect("stdout pipe");
+    let mut stderr = child.stderr.take().expect("stderr pipe");
+    {
+        let mut guard = slot.lock().unwrap();
+        *guard = Some(child);
+    }
+
+    // Поток чтения stdout: прогресс -> канал событий, подсказки путей -> результат.
+    let (res_tx, res_rx) = mpsc::channel::<(Vec<PathBuf>, Vec<String>)>();
+    let events_for_reader = events.clone();
+    std::thread::spawn(move || {
+        let mut hints: Vec<PathBuf> = Vec::new();
+        let mut tail: Vec<String> = Vec::new();
+        let mut buf = String::new();
+        let mut reader = BufReader::new(&mut stdout);
+        loop {
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = buf.trim_end_matches(['\n', '\r']);
+                    if let Some(update) = parse_progress_line(line) {
+                        let _ = events_for_reader.send(DlEvent::Progress {
+                            fraction: update.fraction,
+                            speed: update.speed,
+                            eta: update.eta,
+                        });
+                    }
+                    if let Some(path) = parse_destination_line(line) {
+                        hints.push(path);
+                    }
+                    tail.push(line.to_string());
+                    if tail.len() > 30 {
+                        tail.remove(0);
+                    }
+                }
+            }
+        }
+        let _ = res_tx.send((hints, tail));
+    });
+
+    // Поток чтения stderr.
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    // Держим только хвост, чтобы не копить бесконечно.
+                    if text.len() > 64 * 1024 {
+                        text.drain(..text.len() - 32 * 1024);
+                    }
+                }
+            }
+        }
+        let _ = err_tx.send(text);
+    });
+
+    // Ожидание завершения с polls; отмена — флаг + kill через slot.
+    let mut killed = false;
+    let status: ExitStatus = loop {
+        if cancel.load(Ordering::SeqCst) && !killed {
+            if let Some(child) = slot.lock().unwrap().as_mut() {
+                let _ = child.kill();
+            }
+            killed = true;
+        }
+        let done = {
+            let mut guard = slot.lock().unwrap();
+            match guard.as_mut() {
+                Some(child) => child.try_wait().ok().flatten(),
+                None => None,
+            }
+        };
+        match done {
+            Some(s) => break s,
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    {
+        let mut guard = slot.lock().unwrap();
+        *guard = None;
+    }
+
+    // Не дожидаемся reader-потоков бесконечно: при убийстве yt-dlp
+    // дочерний ffmpeg может какое-то время держать pipe.
+    let (hints, tail_lines) = res_rx
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap_or_else(|_| (Vec::new(), Vec::new()));
+    let stderr_text = err_rx
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or_default();
+
+    if cancel.load(Ordering::SeqCst) {
+        return DlOutcome {
+            file: None,
+            error: None,
+            cancelled: true,
+            note: partial_note(
+                &spec.dir,
+                &spec.stem,
+                "Загрузка отменена.",
+            ),
+        };
+    }
+
+    if status.success() {
+        match find_final_file(&spec.dir, &spec.stem, &hints) {
+            Some(file) => DlOutcome {
+                file: Some(file),
+                error: None,
+                cancelled: false,
+                note: String::new(),
+            },
+            None => DlOutcome {
+                file: None,
+                error: Some(
+                    "yt-dlp завершился успешно, но готовый файл не найден в папке загрузки. \
+                     Откройте папку и проверьте её содержимое вручную."
+                        .to_string(),
+                ),
+                cancelled: false,
+                note: String::new(),
+            },
+        }
+    } else {
+        let mut combined = stderr_text;
+        combined.push('\n');
+        combined.push_str(&tail_lines.join("\n"));
+        let mut note = String::new();
+        let partials = find_partial_files(&spec.dir, &spec.stem);
+        if !partials.is_empty() {
+            note = partial_note(&spec.dir, &spec.stem, "Загрузка прервалась.");
+        }
+        DlOutcome {
+            file: None,
+            error: Some(explain_error(&combined)),
+            cancelled: false,
+            note,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Запуск с тайм-аутом (для проверки и определения версий)
+// ---------------------------------------------------------------------------
+
+pub struct CmdOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn run_with_timeout(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<CmdOutput, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить «{program}»: {e}"))?;
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(pipe) = out_pipe.as_mut() {
+            let _ = pipe.read_to_string(&mut s);
+        }
+        s
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(pipe) = err_pipe.as_mut() {
+            let _ = pipe.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "«{program}» не ответил за {} секунд.",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("Ошибка ожидания «{program}»: {e}")),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(CmdOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
+
+/// Определяет наличие инструмента и его версию (первая строка `--version`).
+pub fn detect_tool(program: &str) -> Option<String> {
+    let out = run_with_timeout(program, &["--version".to_string()], Duration::from_secs(10)).ok()?;
+    if !out.success {
+        return None;
+    }
+    let first = out.stdout.lines().next()?.trim().to_string();
+    if first.is_empty() {
+        return None;
+    }
+    // ffmpeg: "ffmpeg version 7.1.1 Copyright..." -> оставляем "7.1.1".
+    if program.contains("ffmpeg") {
+        let tokens: Vec<&str> = first.split_whitespace().collect();
+        for (i, t) in tokens.iter().enumerate() {
+            if *t == "version" {
+                if let Some(v) = tokens.get(i + 1) {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    Some(first.split_whitespace().next().unwrap_or(&first).to_string())
+}
+
+/// Путь к yt-dlp: сначала PATH, затем ~/.local/bin (pip --user установка).
+pub fn find_ytdlp() -> String {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let candidate = Path::new(dir).join("yt-dlp");
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let candidate = Path::new(&home).join(".local/bin/yt-dlp");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    "yt-dlp".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_urls() {
+        assert!(validate_url("https://www.youtube.com/watch?v=abc").is_ok());
+        assert!(validate_url("http://example.com/video.mp4").is_ok());
+        assert!(validate_url("  https://example.com/a  ").is_ok());
+        assert!(validate_url("").is_err());
+        assert!(validate_url("ftp://example.com/file").is_err());
+        assert!(validate_url("https://example.com/a b").is_err());
+        assert!(validate_url("--help").is_err());
+        assert!(validate_url("https://").is_err());
+        assert!(validate_url("https://exa mple.com/").is_err());
+        assert!(validate_url("https://example.com:abc/").is_err());
+        assert!(validate_url("https://localhost:8080/v").is_ok());
+    }
+
+    #[test]
+    fn redacts_credentials() {
+        assert_eq!(
+            redact_url("https://user:secret@example.com/v?x=1"),
+            "https://***@example.com/v?x=1"
+        );
+        assert_eq!(
+            redact_url("https://example.com/v"),
+            "https://example.com/v"
+        );
+        assert_eq!(redact_url("без ссылки"), "без ссылки");
+    }
+
+    #[test]
+    fn sanitizes_titles() {
+        assert_eq!(sanitize_stem("Видео: что/где? *test*"), "Видео что где test");
+        assert_eq!(sanitize_stem("   "), "download");
+        assert_eq!(sanitize_stem("..."), "download");
+        assert_eq!(sanitize_stem("Имя...   "), "Имя");
+        let long = "а".repeat(150);
+        assert_eq!(sanitize_stem(&long).chars().count(), 100);
+    }
+
+    #[test]
+    fn unique_stem_skips_completed_but_reuses_partial() {
+        let dir = std::env::temp_dir().join(format!("nexoragrab-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(unique_stem(&dir, "Ролик"), "Ролик");
+        // Только частичная загрузка — имя переиспользуется (докачка).
+        std::fs::write(dir.join("Ролик.mp4.part"), b"x").unwrap();
+        assert_eq!(unique_stem(&dir, "Ролик"), "Ролик");
+        // Готовый файл есть — нужен следующий номер.
+        std::fs::write(dir.join("Ролик.mp4"), b"x").unwrap();
+        assert_eq!(unique_stem(&dir, "Ролик"), "Ролик (2)");
+        std::fs::write(dir.join("Ролик (2).webm"), b"x").unwrap();
+        assert_eq!(unique_stem(&dir, "Ролик"), "Ролик (3)");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_progress() {
+        let u = parse_progress_line("[download]  45.2% of  25.00MiB at  1.25MiB/s ETA 00:07").unwrap();
+        assert!((u.fraction - 0.452).abs() < 1e-9);
+        assert_eq!(u.speed, "1.25MiB/s");
+        assert_eq!(u.eta, "00:07");
+
+        let u2 = parse_progress_line("[download] 100% of  10.00MiB in 00:00:03").unwrap();
+        assert!((u2.fraction - 1.0).abs() < 1e-9);
+
+        let u3 = parse_progress_line("[download]    1.23MiB at  2.00MiB/s").unwrap();
+        assert_eq!(u3.fraction, -1.0);
+        assert_eq!(u3.speed, "2.00MiB/s");
+
+        assert!(parse_progress_line("[info] something").is_none());
+        assert!(parse_progress_line("[download] Destination: /tmp/x.mp4").is_none());
+    }
+
+    #[test]
+    fn parses_destinations() {
+        assert_eq!(
+            parse_destination_line("[Merger] Merging formats into \"/home/user/Видео.mp4\""),
+            Some(PathBuf::from("/home/user/Видео.mp4"))
+        );
+        assert_eq!(
+            parse_destination_line("[ExtractAudio] Destination: /home/user/Аудио.mp3"),
+            Some(PathBuf::from("/home/user/Аудио.mp3"))
+        );
+    }
+
+    #[test]
+    fn builds_download_args_safely() {
+        let spec = DownloadSpec {
+            ytdlp: "yt-dlp".to_string(),
+            url: "https://example.com/watch?v=1".to_string(),
+            dir: PathBuf::from("/tmp/downloads"),
+            stem: "Моё видео".to_string(),
+            selector: "bv*+ba/best".to_string(),
+            extract_mp3: true,
+        };
+        let args = build_download_args(&spec);
+        let dashdash = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[dashdash + 1], spec.url);
+        assert!(args.iter().any(|a| a == "--extract-audio"));
+        assert!(args.iter().any(|a| a.ends_with("Моё видео.%(ext)s")));
+        assert!(args.iter().any(|a| a == "--no-overwrites"));
+    }
+
+    fn fmt(id: &str, ext: &str, h: Option<i64>, vc: &str, ac: &str, tbr: f64, abr: Option<f64>) -> FormatInfo {
+        FormatInfo {
+            format_id: id.to_string(),
+            ext: ext.to_string(),
+            width: h.map(|x| x * 16 / 9),
+            height: h,
+            vcodec: vc.to_string(),
+            acodec: ac.to_string(),
+            tbr: Some(tbr),
+            abr,
+            filesize: None,
+        }
+    }
+
+    #[test]
+    fn builds_options_from_formats() {
+        let formats = vec![
+            fmt("248", "webm", Some(1080), "vp9", "none", 2500.0, None),
+            fmt("137", "mp4", Some(1080), "avc1", "none", 2000.0, None),
+            fmt("18", "mp4", Some(360), "avc1", "aac", 500.0, None),
+            fmt("140", "m4a", None, "none", "aac", 0.0, Some(128.0)),
+            fmt("251", "webm", None, "none", "opus", 0.0, Some(160.0)),
+        ];
+        let opts = build_options(&formats, false);
+        // Авто + 1080p + 360p + лучшее аудио; без FFmpeg нет MP3.
+        assert_eq!(opts.len(), 4);
+        assert_eq!(opts[1].selector, "248+ba");
+        assert_eq!(opts[2].selector, "18");
+        assert_eq!(opts[3].selector, "251");
+        assert!(!opts.iter().any(|o| o.extract_mp3));
+
+        let opts2 = build_options(&formats, true);
+        assert_eq!(opts2.len(), 5);
+        assert!(opts2.iter().any(|o| o.extract_mp3 && o.selector == "ba"));
+    }
+
+    #[test]
+    fn explains_common_errors() {
+        assert!(explain_error("ERROR: Unsupported URL: https://x").contains("не поддерживается"));
+        assert!(explain_error("ERROR: Private video").contains("приватное"));
+        assert!(explain_error("ERROR: ffmpeg not found").contains("FFmpeg"));
+        assert!(explain_error("Postprocessing: ffmpeg not recognized").contains("FFmpeg"));
+        assert!(explain_error("ERROR: unable to download video data: HTTP Error 403: Forbidden").contains("403"));
+        assert!(explain_error("ERROR: Video unavailable").contains("недоступно"));
+        let other = explain_error("ERROR: что-то странное https://user:pw@host/v");
+        assert!(!other.contains("user:pw"));
+        assert!(other.contains("***@"));
+    }
+
+    #[test]
+    fn formats_sizes_and_durations() {
+        assert_eq!(human_size(512.0), "512 Б");
+        assert_eq!(human_size(1024.0), "1 КиБ");
+        assert_eq!(human_size(1536.0), "1.5 КиБ");
+        assert_eq!(format_duration(65.0), "1:05");
+        assert_eq!(format_duration(3661.0), "1:01:01");
+        assert_eq!(format_duration(0.0), "0:00");
+    }
+}

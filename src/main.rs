@@ -1,0 +1,1223 @@
+//! NexoraGrab — графический интерфейс для загрузки видео и аудио
+//! через yt-dlp. Скачивание выполняется только по явному нажатию
+//! пользователем кнопки «Скачать», в фоновых потоках; окно не зависает.
+//!
+//! Программа помогает скачивать материалы при наличии у пользователя
+//! права на загрузку и при соблюдении условий соответствующего сервиса.
+//! DRM и защита доступа ею не обходятся.
+
+mod json;
+mod yt;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use gtk4::gio::prelude::FileExt;
+use gtk4::glib::prelude::ObjectExt;
+use gtk4::prelude::*;
+use gtk4::{gio, glib, Application, ApplicationWindow};
+
+const APP_ID: &str = "io.github.loukiz123maker.NexoraGrab";
+
+// ---------------------------------------------------------------------------
+// Состояние приложения (живёт в UI-потоке)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum TaskStatus {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+struct Task {
+    id: u64,
+    title: String,
+    url_display: String,
+    kind_label: String,
+    status: TaskStatus,
+    progress: f64, // -1.0 — размер неизвестен
+    speed: String,
+    eta: String,
+    file: Option<PathBuf>,
+    dir: PathBuf,
+    message: String,
+    spec: yt::DownloadSpec,
+}
+
+struct RowWidgets {
+    status_label: gtk4::Label,
+    bar: gtk4::ProgressBar,
+    open_btn: gtk4::Button,
+    folder_btn: gtk4::Button,
+    cancel_btn: gtk4::Button,
+    remove_btn: gtk4::Button,
+}
+
+struct State {
+    tasks: Vec<Task>,
+    rows: HashMap<u64, RowWidgets>,
+    next_id: u64,
+    download_dir: PathBuf,
+    concurrency: usize,
+    probe: Option<yt::ProbeInfo>,
+    options: Vec<yt::FormatOption>,
+    probing: bool,
+    deps_known: bool,
+    ytdlp: Option<String>,
+    ytdlp_version: Option<String>,
+    ffmpeg: Option<String>,
+    children: HashMap<u64, Arc<Mutex<Option<Child>>>>,
+    cancels: HashMap<u64, Arc<AtomicBool>>,
+}
+
+type SharedState = Rc<RefCell<State>>;
+
+struct Ui {
+    url_entry: gtk4::Entry,
+    check_btn: gtk4::Button,
+    download_btn: gtk4::Button,
+    folder_btn: gtk4::Button,
+    folder_label: gtk4::Label,
+    title_label: gtk4::Label,
+    meta_label: gtk4::Label,
+    format_dropdown: gtk4::DropDown,
+    status_label: gtk4::Label,
+    deps_label: gtk4::Label,
+    deps_hint: gtk4::Label,
+    tasks_box: gtk4::ListBox,
+    tx: mpsc::Sender<Msg>,
+}
+
+enum Msg {
+    DepsDone {
+        /// (путь к программе, версия)
+        ytdlp: Option<(String, String)>,
+        ffmpeg: Option<String>,
+    },
+    ProbeDone {
+        result: Result<yt::ProbeInfo, String>,
+    },
+    Progress {
+        id: u64,
+        fraction: f64,
+        speed: String,
+        eta: String,
+    },
+    TaskFinished {
+        id: u64,
+        outcome: yt::DlOutcome,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StatusKind {
+    Info,
+    Error,
+    Ok,
+    Warn,
+}
+
+// ---------------------------------------------------------------------------
+// Настройки (только папка и число одновременных загрузок; без ссылок)
+// ---------------------------------------------------------------------------
+
+fn settings_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(
+        Path::new(&home)
+            .join(".config")
+            .join("nexoragrab")
+            .join("settings.conf"),
+    )
+}
+
+fn default_download_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        let downloads = Path::new(&home).join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+        return Path::new(&home).to_path_buf();
+    }
+    PathBuf::from(".")
+}
+
+fn load_settings() -> (PathBuf, usize) {
+    let mut dir = default_download_dir();
+    let mut concurrency = 2usize;
+    if let Some(path) = settings_path() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix("dir=") {
+                    if !value.trim().is_empty() {
+                        dir = PathBuf::from(value.trim());
+                    }
+                } else if let Some(value) = line.strip_prefix("concurrency=") {
+                    if let Ok(n) = value.trim().parse::<usize>() {
+                        concurrency = n.clamp(1, 3);
+                    }
+                }
+            }
+        }
+    }
+    (dir, concurrency)
+}
+
+fn save_settings(dir: &Path, concurrency: usize) {
+    let Some(path) = settings_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let text = format!(
+        "dir={}\nconcurrency={}\n",
+        dir.to_string_lossy(),
+        concurrency
+    );
+    let _ = std::fs::write(path, text);
+}
+
+// ---------------------------------------------------------------------------
+// Вспомогательные функции интерфейса
+// ---------------------------------------------------------------------------
+
+fn set_status(ui: &Ui, text: &str, kind: StatusKind) {
+    let label = &ui.status_label;
+    for class in ["nx-error", "nx-success", "nx-warn"] {
+        label.remove_css_class(class);
+    }
+    match kind {
+        StatusKind::Error => label.add_css_class("nx-error"),
+        StatusKind::Ok => label.add_css_class("nx-success"),
+        StatusKind::Warn => label.add_css_class("nx-warn"),
+        StatusKind::Info => {}
+    }
+    label.set_text(text);
+}
+
+fn refresh_controls(state: &State, ui: &Ui) {
+    let deps_ready = state.deps_known && state.ytdlp.is_some();
+    ui.check_btn.set_sensitive(deps_ready && !state.probing);
+    let has_option = state
+        .probe
+        .is_some()
+        .then(|| {
+            (ui.format_dropdown.selected() as usize) < state.options.len() && !state.options.is_empty()
+        })
+        .unwrap_or(false);
+    ui.download_btn
+        .set_sensitive(deps_ready && !state.probing && has_option);
+}
+
+fn open_with_xdg(path: &Path) {
+    let _ = std::process::Command::new("xdg-open")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn task_status_text(task: &Task) -> String {
+    match task.status {
+        TaskStatus::Queued => format!("В очереди · {} · {}", task.kind_label, task.url_display),
+        TaskStatus::Running => {
+            let mut parts = vec![task.kind_label.clone()];
+            if task.progress >= 0.0 {
+                parts.push(format!("{}%", (task.progress * 100.0).round() as i64));
+            }
+            if !task.speed.is_empty() {
+                parts.push(task.speed.clone());
+            }
+            if !task.eta.is_empty() {
+                parts.push(format!("осталось ~{}", task.eta));
+            }
+            format!("Загрузка · {}", parts.join(" · "))
+        }
+        TaskStatus::Done => "Готово".to_string(),
+        TaskStatus::Failed => {
+            if task.message.is_empty() {
+                "Ошибка загрузки".to_string()
+            } else {
+                format!("Ошибка: {}", task.message)
+            }
+        }
+        TaskStatus::Cancelled => {
+            if task.message.is_empty() {
+                "Отменено".to_string()
+            } else {
+                task.message.clone()
+            }
+        }
+    }
+}
+
+fn sync_row(state: &State, _ui: &Ui, id: u64) {
+    let Some(task) = state.tasks.iter().find(|t| t.id == id) else {
+        return;
+    };
+    let Some(row) = state.rows.get(&id) else { return };
+    row.status_label.set_text(&task_status_text(task));
+    if task.progress >= 0.0 {
+        row.bar.set_fraction(task.progress.clamp(0.0, 1.0));
+        row.bar.set_text(Some(&format!(
+            "{}%",
+            (task.progress * 100.0).round() as i64
+        )));
+    } else if task.status == TaskStatus::Running {
+        row.bar.set_fraction(0.0);
+        row.bar.set_text(Some("…"));
+    } else if task.status == TaskStatus::Done {
+        row.bar.set_fraction(1.0);
+        row.bar.set_text(Some("100%"));
+    }
+    let finished = matches!(
+        task.status,
+        TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
+    );
+    row.open_btn.set_sensitive(task.file.is_some());
+    row.open_btn.set_visible(task.status == TaskStatus::Done);
+    row.folder_btn.set_visible(task.file.is_some() || finished);
+    row.cancel_btn
+        .set_visible(matches!(task.status, TaskStatus::Queued | TaskStatus::Running));
+    row.remove_btn.set_visible(finished);
+}
+
+/// Запускает очередные загрузки, пока есть свободные «слоты».
+fn scheduler(state: &SharedState, ui: &Rc<Ui>) {
+    let mut st = state.borrow_mut();
+    let mut running = st
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Running)
+        .count();
+    while running < st.concurrency {
+        let Some(index) = st
+            .tasks
+            .iter()
+            .position(|t| t.status == TaskStatus::Queued)
+        else {
+            break;
+        };
+        let id = st.tasks[index].id;
+        let spec = st.tasks[index].spec.clone();
+        st.tasks[index].status = TaskStatus::Running;
+
+        let slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        st.children.insert(id, slot.clone());
+        st.cancels.insert(id, cancel_flag.clone());
+
+        let (ev_tx, ev_rx) = mpsc::channel::<yt::DlEvent>();
+        let msg_tx = ui.tx.clone();
+        let slot_for_worker = slot.clone();
+        std::thread::spawn(move || {
+            let outcome = yt::run_download(&spec, cancel_flag, ev_tx, slot_for_worker);
+            let _ = msg_tx.send(Msg::TaskFinished { id, outcome });
+        });
+        let msg_tx2 = ui.tx.clone();
+        std::thread::spawn(move || {
+            for event in ev_rx {
+                if let yt::DlEvent::Progress {
+                    fraction,
+                    speed,
+                    eta,
+                } = event
+                {
+                    let _ = msg_tx2.send(Msg::Progress {
+                        id,
+                        fraction,
+                        speed,
+                        eta,
+                    });
+                }
+            }
+        });
+
+        running += 1;
+        sync_row(&st, ui, id);
+    }
+}
+
+fn cancel_task(state: &SharedState, ui: &Rc<Ui>, id: u64) {
+    let mut cancelled_from_queue = false;
+    {
+        let mut st = state.borrow_mut();
+        let status = st
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.status.clone());
+        match status {
+            Some(TaskStatus::Queued) => {
+                if let Some(task) = st.tasks.iter_mut().find(|t| t.id == id) {
+                    task.status = TaskStatus::Cancelled;
+                    task.message =
+                        "Снята из очереди до начала загрузки. Файл не создавался.".to_string();
+                }
+                cancelled_from_queue = true;
+                sync_row(&st, ui, id);
+            }
+            Some(TaskStatus::Running) => {
+                if let Some(flag) = st.cancels.get(&id) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                if let Some(slot) = st.children.get(&id) {
+                    if let Some(child) = slot.lock().unwrap().as_mut() {
+                        let _ = child.kill();
+                    }
+                }
+                if let Some(task) = st.tasks.iter_mut().find(|t| t.id == id) {
+                    task.speed.clear();
+                    task.eta.clear();
+                }
+                sync_row(&st, ui, id);
+            }
+            _ => {}
+        }
+    }
+    if cancelled_from_queue {
+        scheduler(state, ui);
+    }
+}
+
+fn remove_task(state: &SharedState, ui: &Rc<Ui>, id: u64) {
+    {
+        let mut st = state.borrow_mut();
+        st.tasks.retain(|t| t.id != id);
+        st.rows.remove(&id);
+        st.children.remove(&id);
+        st.cancels.remove(&id);
+    }
+    rebuild_rows(state, ui);
+}
+
+/// Полностью перестраивает строки очереди (при добавлении/удалении задач).
+fn rebuild_rows(state: &SharedState, ui: &Rc<Ui>) {
+    let mut st = state.borrow_mut();
+    while let Some(child) = ui.tasks_box.first_child() {
+        ui.tasks_box.remove(&child);
+    }
+    st.rows.clear();
+
+    let ids: Vec<u64> = st.tasks.iter().map(|t| t.id).collect();
+    for id in ids {
+        let Some(task) = st.tasks.iter().find(|t| t.id == id) else {
+            continue;
+        };
+        let title = task.title.clone();
+
+        let title_label = gtk4::Label::builder()
+            .label(&title)
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .hexpand(true)
+            .build();
+        let status_label = gtk4::Label::builder().xalign(0.0).wrap(true).build();
+        status_label.add_css_class("nx-dim");
+
+        let text_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(4)
+            .hexpand(true)
+            .build();
+        text_box.append(&title_label);
+        text_box.append(&status_label);
+
+        let bar = gtk4::ProgressBar::builder()
+            .show_text(true)
+            .hexpand(true)
+            .build();
+
+        let main_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(4)
+            .hexpand(true)
+            .build();
+        main_box.append(&text_box);
+        main_box.append(&bar);
+
+        let open_btn = gtk4::Button::with_label("Открыть файл");
+        let folder_btn = gtk4::Button::with_label("Папка");
+        let cancel_btn = gtk4::Button::with_label("Отменить");
+        let remove_btn = gtk4::Button::with_label("Убрать");
+        for b in [&open_btn, &folder_btn, &cancel_btn, &remove_btn] {
+            b.set_margin_start(4);
+            b.set_margin_end(4);
+        }
+
+        // Обработчики кнопок строки. Состояние ищется по id в момент нажатия,
+        // поэтому актуально даже после завершения загрузки.
+        {
+            let state_c = state.clone();
+            open_btn.connect_clicked(move |_| {
+                let file = state_c
+                    .borrow()
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.file.clone());
+                if let Some(path) = file {
+                    open_with_xdg(&path);
+                }
+            });
+        }
+        {
+            let state_c = state.clone();
+            folder_btn.connect_clicked(move |_| {
+                let dir = state_c
+                    .borrow()
+                    .tasks
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| match &t.file {
+                        Some(f) => f
+                            .parent()
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_else(|| t.dir.clone()),
+                        None => t.dir.clone(),
+                    });
+                if let Some(path) = dir {
+                    open_with_xdg(&path);
+                }
+            });
+        }
+        {
+            let state_c = state.clone();
+            let ui_c = ui.clone();
+            cancel_btn.connect_clicked(move |_| {
+                cancel_task(&state_c, &ui_c, id);
+            });
+        }
+        {
+            let state_c = state.clone();
+            let ui_c = ui.clone();
+            remove_btn.connect_clicked(move |_| {
+                remove_task(&state_c, &ui_c, id);
+            });
+        }
+
+        let buttons_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .build();
+        buttons_box.append(&open_btn);
+        buttons_box.append(&folder_btn);
+        buttons_box.append(&cancel_btn);
+        buttons_box.append(&remove_btn);
+
+        let row_box = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(8)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(10)
+            .margin_end(10)
+            .build();
+        row_box.append(&main_box);
+        row_box.append(&buttons_box);
+
+        let list_row = gtk4::ListBoxRow::builder().child(&row_box).build();
+        ui.tasks_box.append(&list_row);
+
+        st.rows.insert(
+            id,
+            RowWidgets {
+                status_label,
+                bar,
+                open_btn,
+                folder_btn,
+                cancel_btn,
+                remove_btn,
+            },
+        );
+        sync_row(&st, ui, id);
+    }
+}
+
+fn fill_options(state: &mut State, ui: &Ui, info: &yt::ProbeInfo, options: Vec<yt::FormatOption>) {
+    ui.title_label.set_text(&info.title);
+    ui.title_label.set_visible(true);
+    state.options = options;
+    if state.options.is_empty() {
+        let list = gtk4::StringList::new(&["Доступные форматы не найдены"]);
+        ui.format_dropdown.set_model(Some(&list));
+        ui.format_dropdown.set_selected(0);
+        set_status(
+            ui,
+            "yt-dlp получил информацию, но доступных форматов не нашлось.",
+            StatusKind::Error,
+        );
+    } else {
+        let labels: Vec<String> = state.options.iter().map(|o| o.label.clone()).collect();
+        let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        let list = gtk4::StringList::new(&refs);
+        ui.format_dropdown.set_model(Some(&list));
+        ui.format_dropdown.set_selected(0);
+    }
+    state.probe = Some(info.clone());
+}
+
+fn handle_msg(state: &SharedState, ui: &Rc<Ui>, msg: Msg) {
+    match msg {
+        Msg::DepsDone { ytdlp, ffmpeg } => {
+            let probe_snapshot = {
+                let mut st = state.borrow_mut();
+                st.deps_known = true;
+                st.ytdlp = ytdlp.as_ref().map(|(p, _)| p.clone());
+                st.ytdlp_version = ytdlp.as_ref().map(|(_, v)| v.clone());
+                st.ffmpeg = ffmpeg.clone();
+                st.probe.clone()
+            };
+
+            let mut deps_text = String::new();
+            let mut hint = String::new();
+            match &ytdlp {
+                Some((_, version)) => deps_text.push_str(&format!("yt-dlp {version} установлен")),
+                None => {
+                    deps_text.push_str("yt-dlp НЕ найден");
+                    hint.push_str(
+                        "Для работы нужен yt-dlp: sudo pacman -S yt-dlp (пакет есть в репозиториях CachyOS). ",
+                    );
+                }
+            }
+            deps_text.push_str(" · ");
+            match &ffmpeg {
+                Some(v) => deps_text.push_str(&format!("FFmpeg {v} установлен")),
+                None => {
+                    deps_text.push_str("FFmpeg НЕ найден");
+                    hint.push_str(
+                        "Для объединения видео+звука и конвертации в MP3 нужен FFmpeg: sudo pacman -S ffmpeg.",
+                    );
+                }
+            }
+            ui.deps_label.set_text(&deps_text);
+            ui.deps_label.remove_css_class("nx-error");
+            ui.deps_label.remove_css_class("nx-warn");
+            ui.deps_label.remove_css_class("nx-success");
+            ui.deps_label.add_css_class("nx-dim");
+            if ytdlp.is_none() {
+                ui.deps_label.add_css_class("nx-error");
+            } else if ffmpeg.is_none() {
+                ui.deps_label.add_css_class("nx-warn");
+            } else {
+                ui.deps_label.add_css_class("nx-success");
+            }
+            ui.deps_hint.set_text(hint.trim());
+            ui.deps_hint.set_visible(!hint.trim().is_empty());
+
+            if let Some(probe_info) = probe_snapshot {
+                let options = yt::build_options(&probe_info.formats, ffmpeg.is_some());
+                let mut st = state.borrow_mut();
+                fill_options(&mut st, ui, &probe_info, options);
+            }
+            refresh_controls(&state.borrow(), ui);
+        }
+        Msg::ProbeDone { result } => {
+            match result {
+                Ok(info) => {
+                    let has_ffmpeg = state.borrow().ffmpeg.is_some();
+                    let options = yt::build_options(&info.formats, has_ffmpeg);
+                    {
+                        let mut st = state.borrow_mut();
+                        st.probing = false;
+                        fill_options(&mut st, ui, &info, options);
+                    }
+                    let meta_parts: Vec<String> = vec![
+                        info.uploader.clone().unwrap_or_default(),
+                        info.duration.map(yt::format_duration).unwrap_or_default(),
+                    ]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                    ui.meta_label.set_text(&meta_parts.join(" · "));
+                    ui.meta_label.set_visible(!meta_parts.is_empty());
+                    set_status(
+                        ui,
+                        "Ссылка проверена. Выберите формат и нажмите «Скачать».",
+                        StatusKind::Ok,
+                    );
+                }
+                Err(message) => {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.probing = false;
+                        st.probe = None;
+                        st.options.clear();
+                    }
+                    set_status(ui, &message, StatusKind::Error);
+                }
+            }
+            refresh_controls(&state.borrow(), ui);
+        }
+        Msg::Progress {
+            id,
+            fraction,
+            speed,
+            eta,
+        } => {
+            {
+                let mut st = state.borrow_mut();
+                if let Some(task) = st.tasks.iter_mut().find(|t| t.id == id) {
+                    if fraction >= 0.0 {
+                        task.progress = fraction;
+                    }
+                    task.speed = speed;
+                    task.eta = eta;
+                }
+                sync_row(&st, ui, id);
+            }
+        }
+        Msg::TaskFinished { id, outcome } => {
+            let was_running = {
+                let mut st = state.borrow_mut();
+                let was_running = st
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == id && t.status == TaskStatus::Running);
+                if let Some(task) = st.tasks.iter_mut().find(|t| t.id == id) {
+                    task.speed.clear();
+                    task.eta.clear();
+                    if outcome.cancelled {
+                        task.status = TaskStatus::Cancelled;
+                        task.message = outcome.note.clone();
+                        if task.progress < 0.0 {
+                            task.progress = 0.0;
+                        }
+                    } else if let Some(file) = outcome.file.clone() {
+                        task.status = TaskStatus::Done;
+                        task.file = Some(file);
+                        task.progress = 1.0;
+                        task.message.clear();
+                    } else {
+                        task.status = TaskStatus::Failed;
+                        task.message = outcome.error.clone().unwrap_or_default();
+                        if !outcome.note.is_empty() {
+                            if task.message.is_empty() {
+                                task.message = outcome.note.clone();
+                            } else {
+                                task.message = format!("{}\n{}", task.message, outcome.note);
+                            }
+                        }
+                    }
+                }
+                st.children.remove(&id);
+                st.cancels.remove(&id);
+                sync_row(&st, ui, id);
+                was_running
+            };
+            if was_running {
+                scheduler(state, ui);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Построение интерфейса
+// ---------------------------------------------------------------------------
+
+fn load_css() {
+    let provider = gtk4::CssProvider::new();
+    provider.load_from_string(
+        "
+        window, dialog { background-color: #1e1f24; color: #ececec; }
+        .nx-title { font-size: 20px; font-weight: bold; color: #f5f5f5; }
+        .nx-dim { color: #9aa0a6; font-size: 12px; }
+        .nx-error { color: #ff7a7a; }
+        .nx-success { color: #7bd88a; }
+        .nx-warn { color: #ffc857; }
+        button { border-radius: 6px; padding: 6px 12px; }
+        entry, dropdown, spinbutton { border-radius: 6px; }
+        list { background-color: transparent; }
+        row { border-bottom: 1px solid #33353d; }
+        ",
+    );
+    if let Some(display) = gtk4::gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+    if let Some(settings) = gtk4::Settings::default() {
+        settings.set_property("gtk-application-prefer-dark-theme", true);
+    }
+}
+
+fn build_ui(app: &Application) {
+    let (initial_dir, initial_concurrency) = load_settings();
+
+    let window = ApplicationWindow::builder()
+        .application(app)
+        .title("NexoraGrab")
+        .default_width(820)
+        .default_height(680)
+        .build();
+
+    let heading = gtk4::Label::builder()
+        .label("NexoraGrab")
+        .xalign(0.0)
+        .build();
+    heading.add_css_class("nx-title");
+    let subtitle = gtk4::Label::builder()
+        .label("Загрузка видео и аудио через yt-dlp — только при наличии у вас права на загрузку и с соблюдением правил сервиса.")
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    subtitle.add_css_class("nx-dim");
+    subtitle.set_margin_bottom(6);
+
+    let url_entry = gtk4::Entry::builder()
+        .placeholder_text("Вставьте ссылку на видео или аудио (https://…)")
+        .hexpand(true)
+        .build();
+    let check_btn = gtk4::Button::with_label("Проверить");
+    let download_btn = gtk4::Button::with_label("Скачать");
+    download_btn.add_css_class("suggested-action");
+
+    let url_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    url_row.append(&url_entry);
+    url_row.append(&check_btn);
+    url_row.append(&download_btn);
+
+    let title_label = gtk4::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    let meta_label = gtk4::Label::builder()
+        .xalign(0.0)
+        .visible(false)
+        .build();
+    meta_label.add_css_class("nx-dim");
+
+    let format_label = gtk4::Label::builder()
+        .label("Формат:")
+        .xalign(0.0)
+        .build();
+    let placeholder_list = gtk4::StringList::new(&["Сначала нажмите «Проверить»"]);
+    let format_dropdown = gtk4::DropDown::builder()
+        .model(&placeholder_list)
+        .hexpand(true)
+        .build();
+
+    let format_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    format_row.append(&format_label);
+    format_row.append(&format_dropdown);
+
+    let folder_label_text = initial_dir.to_string_lossy().into_owned();
+    let folder_label = gtk4::Label::builder()
+        .label(format!("Папка сохранения: {folder_label_text}"))
+        .xalign(0.0)
+        .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+        .hexpand(true)
+        .build();
+    let folder_btn = gtk4::Button::with_label("Выбрать папку…");
+
+    let concurrency_label = gtk4::Label::new(Some("Одновременных загрузок:"));
+    let adjustment = gtk4::Adjustment::new(initial_concurrency as f64, 1.0, 3.0, 1.0, 1.0, 0.0);
+    let concurrency_spin = gtk4::SpinButton::new(Some(&adjustment), 0.0, 0);
+    concurrency_spin.set_tooltip_text(Some("Сколько загрузок выполнять одновременно"));
+
+    let folder_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    folder_row.append(&folder_label);
+    folder_row.append(&folder_btn);
+    folder_row.append(&concurrency_label);
+    folder_row.append(&concurrency_spin);
+
+    let status_label = gtk4::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .label("Программа запускается…")
+        .build();
+    let deps_label = gtk4::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .label("Проверяем инструменты yt-dlp и FFmpeg…")
+        .build();
+    deps_label.add_css_class("nx-dim");
+    let deps_hint = gtk4::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .build();
+    deps_hint.add_css_class("nx-warn");
+
+    let tasks_heading = gtk4::Label::builder()
+        .label("Очередь загрузок")
+        .xalign(0.0)
+        .build();
+    tasks_heading.add_css_class("nx-title");
+
+    let tasks_box = gtk4::ListBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    let tasks_scroll = gtk4::ScrolledWindow::builder()
+        .hexpand(true)
+        .vexpand(true)
+        .child(&tasks_box)
+        .build();
+    tasks_scroll.set_min_content_height(180);
+
+    let root = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(10)
+        .margin_top(16)
+        .margin_bottom(16)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    root.append(&heading);
+    root.append(&subtitle);
+    root.append(&url_row);
+    root.append(&title_label);
+    root.append(&meta_label);
+    root.append(&format_row);
+    root.append(&folder_row);
+    root.append(&status_label);
+    root.append(&deps_label);
+    root.append(&deps_hint);
+    root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    root.append(&tasks_heading);
+    root.append(&tasks_scroll);
+
+    window.set_child(Some(&root));
+
+    let (tx, rx) = mpsc::channel::<Msg>();
+    let rx = Rc::new(RefCell::new(rx));
+
+    let state: SharedState = Rc::new(RefCell::new(State {
+        tasks: Vec::new(),
+        rows: HashMap::new(),
+        next_id: 1,
+        download_dir: initial_dir,
+        concurrency: initial_concurrency,
+        probe: None,
+        options: Vec::new(),
+        probing: false,
+        deps_known: false,
+        ytdlp: None,
+        ytdlp_version: None,
+        ffmpeg: None,
+        children: HashMap::new(),
+        cancels: HashMap::new(),
+    }));
+
+    let ui = Rc::new(Ui {
+        url_entry,
+        check_btn,
+        download_btn,
+        folder_btn,
+        folder_label,
+        title_label,
+        meta_label,
+        format_dropdown,
+        status_label,
+        deps_label,
+        deps_hint,
+        tasks_box,
+        tx,
+    });
+
+    // Периодический опрос канала сообщений (UI не блокируется).
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        let rx_c = rx.clone();
+        glib::timeout_add_local(Duration::from_millis(120), move || {
+            let mut pending: Vec<Msg> = Vec::new();
+            {
+                let rx_ref = rx_c.borrow();
+                loop {
+                    match rx_ref.try_recv() {
+                        Ok(msg) => pending.push(msg),
+                        Err(_) => break,
+                    }
+                }
+            }
+            for msg in pending {
+                handle_msg(&state_c, &ui_c, msg);
+            }
+            std::ops::ControlFlow::Continue
+        });
+    }
+
+    // Проверка наличия инструментов в фоне.
+    {
+        let tx = ui.tx.clone();
+        std::thread::spawn(move || {
+            let ytdlp_path = yt::find_ytdlp();
+            let ytdlp_version = yt::detect_tool(&ytdlp_path);
+            let ffmpeg_version = yt::detect_tool("ffmpeg");
+            let _ = tx.send(Msg::DepsDone {
+                ytdlp: ytdlp_version.map(|v| (ytdlp_path.clone(), v)),
+                ffmpeg: ffmpeg_version,
+            });
+        });
+    }
+
+    // Кнопка «Проверить».
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        ui.check_btn.connect_clicked(move |_| {
+            start_probe(&state_c, &ui_c);
+        });
+    }
+    // Enter в поле ссылки = «Проверить».
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        ui.url_entry.connect_activate(move |_| {
+            start_probe(&state_c, &ui_c);
+        });
+    }
+    // Изменение ссылки сбрасывает прошлый результат проверки.
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        ui.url_entry.connect_changed(move |_| {
+            let has_probe = state_c.borrow().probe.is_some();
+            if has_probe {
+                {
+                    let mut st = state_c.borrow_mut();
+                    st.probe = None;
+                    st.options.clear();
+                }
+                ui_c.title_label.set_visible(false);
+                ui_c.meta_label.set_visible(false);
+                let list = gtk4::StringList::new(&["Сначала нажмите «Проверить»"]);
+                ui_c.format_dropdown.set_model(Some(&list));
+                ui_c.format_dropdown.set_selected(0);
+                set_status(
+                    &ui_c,
+                    "Ссылка изменена — выполните проверку снова.",
+                    StatusKind::Info,
+                );
+                refresh_controls(&state_c.borrow(), &ui_c);
+            }
+        });
+    }
+    // Кнопка «Скачать».
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        ui.download_btn.connect_clicked(move |_| {
+            enqueue_download(&state_c, &ui_c);
+        });
+    }
+    // Выбор папки.
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        let window_c = window.clone();
+        ui.folder_btn.connect_clicked(move |_| {
+            let dialog = gtk4::FileDialog::builder()
+                .title("Папка для сохранения загрузок")
+                .build();
+            let state_inner = state_c.clone();
+            let ui_inner = ui_c.clone();
+            dialog.select_folder(
+                Some(&window_c),
+                None::<&gio::Cancellable>,
+                move |result: Result<gio::File, glib::Error>| {
+                    if let Ok(file) = result {
+                        if let Some(path) = file.path() {
+                            let conc = {
+                                let mut st = state_inner.borrow_mut();
+                                st.download_dir = path.clone();
+                                st.concurrency
+                            };
+                            ui_inner
+                                .folder_label
+                                .set_text(&format!("Папка сохранения: {}", path.display()));
+                            save_settings(&path, conc);
+                            set_status(
+                                &ui_inner,
+                                &format!("Папка сохранения: {}", path.display()),
+                                StatusKind::Info,
+                            );
+                        }
+                    }
+                },
+            );
+        });
+    }
+    // Число одновременных загрузок.
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        ui.concurrency_spin.connect_value_changed(move |spin| {
+            let value = spin.value() as usize;
+            {
+                let mut st = state_c.borrow_mut();
+                st.concurrency = value.clamp(1, 3);
+                let dir = st.download_dir.clone();
+                save_settings(&dir, st.concurrency);
+            }
+            scheduler(&state_c, &ui_c);
+        });
+    }
+
+    // При закрытии окна останавливаем активные загрузки,
+    // чтобы не оставлять работающие процессы yt-dlp в фоне.
+    {
+        let state_c = state.clone();
+        window.connect_close_request(move |_| {
+            let st = state_c.borrow();
+            for task in &st.tasks {
+                if task.status == TaskStatus::Running {
+                    if let Some(flag) = st.cancels.get(&task.id) {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    if let Some(slot) = st.children.get(&task.id) {
+                        if let Some(child) = slot.lock().unwrap().as_mut() {
+                            let _ = child.kill();
+                        }
+                    }
+                }
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    refresh_controls(&state.borrow(), &ui);
+    window.present();
+}
+
+fn start_probe(state: &SharedState, ui: &Rc<Ui>) {
+    let url_text = ui.url_entry.text().to_string();
+    let validated = match yt::validate_url(&url_text) {
+        Ok(v) => v,
+        Err(message) => {
+            set_status(ui, &message, StatusKind::Error);
+            return;
+        }
+    };
+    let ytdlp = {
+        let st = state.borrow();
+        if st.probing {
+            return;
+        }
+        match &st.ytdlp {
+            Some(p) => p.clone(),
+            None => {
+                set_status(
+                    ui,
+                    "yt-dlp не найден. Установите пакет: sudo pacman -S yt-dlp",
+                    StatusKind::Error,
+                );
+                return;
+            }
+        }
+    };
+    {
+        let mut st = state.borrow_mut();
+        st.probing = true;
+    }
+    set_status(
+        ui,
+        "Получаем название и доступные форматы… Это может занять до минуты.",
+        StatusKind::Info,
+    );
+    refresh_controls(&state.borrow(), ui);
+
+    let tx = ui.tx.clone();
+    std::thread::spawn(move || {
+        let result = yt::probe(&ytdlp, &validated);
+        let _ = tx.send(Msg::ProbeDone { result });
+    });
+}
+
+fn enqueue_download(state: &SharedState, ui: &Rc<Ui>) {
+    let (probe_info, option, dir, ytdlp_path) = {
+        let st = state.borrow();
+        let Some(info) = st.probe.clone() else {
+            set_status(ui, "Сначала нажмите «Проверить».", StatusKind::Error);
+            return;
+        };
+        let index = ui.format_dropdown.selected() as usize;
+        let Some(option) = st.options.get(index).cloned() else {
+            set_status(ui, "Выберите формат загрузки.", StatusKind::Error);
+            return;
+        };
+        (
+            info,
+            option,
+            st.download_dir.clone(),
+            st.ytdlp.clone().unwrap_or_else(|| "yt-dlp".to_string()),
+        )
+    };
+
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        set_status(
+            ui,
+            &format!("Не удалось создать папку загрузки {}: {e}", dir.display()),
+            StatusKind::Error,
+        );
+        return;
+    }
+    let stem = yt::unique_stem(&dir, &probe_info.title);
+    let spec = yt::DownloadSpec {
+        ytdlp: ytdlp_path,
+        url: probe_info.url.clone(),
+        dir: dir.clone(),
+        stem,
+        selector: option.selector.clone(),
+        extract_mp3: option.extract_mp3,
+    };
+    {
+        let mut st = state.borrow_mut();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.tasks.push(Task {
+            id,
+            title: probe_info.title.clone(),
+            url_display: yt::redact_url(&probe_info.url),
+            kind_label: option.label.clone(),
+            status: TaskStatus::Queued,
+            progress: -1.0,
+            speed: String::new(),
+            eta: String::new(),
+            file: None,
+            dir,
+            message: String::new(),
+            spec,
+        });
+    }
+    rebuild_rows(state, ui);
+    set_status(
+        ui,
+        &format!("«{}» добавлено в очередь.", probe_info.title),
+        StatusKind::Ok,
+    );
+    scheduler(state, ui);
+}
+
+fn main() -> glib::ExitCode {
+    let app = Application::builder().application_id(APP_ID).build();
+    app.connect_activate(|app| {
+        load_css();
+        build_ui(app);
+    });
+    app.run()
+}

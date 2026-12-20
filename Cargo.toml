@@ -1,0 +1,20 @@
+[package]
+name = "nexoragrab"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+description = "NexoraGrab — загрузка видео и аудио через yt-dlp (при наличии прав на загрузку)"
+license = "MIT"
+repository = "https://github.com/loukiz123-maker/NexoraGrab"
+
+[[bin]]
+name = "nexoragrab"
+path = "src/main.rs"
+
+[dependencies]
+# Единственная внешняя зависимость — GTK4. Всё остальное (JSON, запуск
+# yt-dlp, очередь загрузок) реализовано на стандартной библиотеке.
+gtk4 = "0.11"
+
+[profile.release]
+strip = true
