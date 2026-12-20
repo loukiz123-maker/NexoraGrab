@@ -118,12 +118,17 @@ jobs:
     container: archlinux/archlinux:latest
     steps:
       - name: Зависимости Arch (pacman)
+        shell: bash
         run: |
-          pacman -Sy --noconfirm --needed git base-devel rust pkgconf gtk4 yt-dlp ffmpeg xorg-server-xvfb
+          set -o pipefail
+          test -d /etc/pacman.d/gnupg || pacman-key --init
+          pacman -Syu --noconfirm --needed git base-devel rust pkgconf python gtk4 yt-dlp ffmpeg xorg-server-xvfb 2>&1 | tee pacman.log
 
       - name: Получить исходники
+        shell: bash
         run: |
-          git clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" src
+          set -o pipefail
+          git clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" src 2>&1 | tee clone.log
           cd src && git log --oneline -1
 
       - name: Установка через packaging/install.sh
@@ -166,11 +171,13 @@ jobs:
           python3 - <<'PYEOF'
           import json, os, pathlib, re, urllib.request
           chunks = []
-          for name in ("src/smoke.log", "smoke.log", "src/install.log", "install.log"):
-              p = pathlib.Path(name)
-              if p.exists() and p.stat().st_size > 0:
+          for p in sorted(pathlib.Path(".").rglob("*.log")):
+              if p.is_file() and p.stat().st_size > 0:
                   text = re.sub(r"\x1b\[[0-9;]*m", "", p.read_text(errors="replace"))
-                  chunks.append(f"--- {name} ---\n" + "\n".join(text.splitlines()[-40:]))
+                  chunks.append(f"--- {p} ---\n" + "\n".join(text.splitlines()[-40:]))
+          if not chunks:
+              tree = "\n".join(str(p) for p in sorted(pathlib.Path(".").rglob("*")) if p.is_file())[:2000]
+              chunks.append("логи не найдены; файлы:\n" + tree)
           body = "Arch-job упал.\n\n```\n" + "\n".join(chunks)[-6000:] + "\n```\n"
           payload = json.dumps({
               "title": f"CI Arch: ошибка сборки (run {os.environ.get('RUN_ID')})",
