@@ -1620,7 +1620,7 @@ fn build_ui(app: &Application, initial_url: Option<String>) -> ApplicationWindow
         let target =
             gtk4::DropTarget::new(glib::types::Type::STRING, gtk4::gdk::DragAction::COPY);
         target.connect_drop(move |_target, value, _x, _y| {
-            let Some(text) = value.get::<glib::GString>() else {
+            let Ok(text) = value.get::<glib::GString>() else {
                 return false;
             };
             let Some(url) = yt::extract_url_from_text(&text) else {
