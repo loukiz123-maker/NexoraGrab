@@ -126,9 +126,12 @@ jobs:
 
       - name: Получить исходники
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          git clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" src 2>&1 | tee clone.log
+          export GIT_TERMINAL_PROMPT=0
+          git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" src 2>&1 | tee clone.log
           cd src && git log --oneline -1
 
       - name: Установка через packaging/install.sh
