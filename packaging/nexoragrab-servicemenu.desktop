@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Service
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+X-KDE-Priority=TopLevel
+Name=Скачать с помощью NexoraGrab
+Name[en]=Download with NexoraGrab
+Icon=io.github.loukiz123maker.NexoraGrab
+MimeType=text/plain;application/x-desktop;
+Actions=nexoragrab_download;
+
+[Desktop Action nexoragrab_download]
+Name=Скачать видео по ссылке из файла
+Name[en]=Download video from link in file
+Icon=io.github.loukiz123maker.NexoraGrab
+Exec=nexoragrab %f

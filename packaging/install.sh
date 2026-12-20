@@ -8,6 +8,7 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 ICON_DIR="$PREFIX/share/icons/hicolor/scalable/apps"
 DESKTOP_DIR="$PREFIX/share/applications"
+SERVICEMENU_DIR="$PREFIX/share/kio/servicemenus"
 
 cd "$(dirname "$0")/.."
 
@@ -38,10 +39,11 @@ echo "==> Сборка release-версии (это может занять не
 cargo build --release
 
 echo "==> Установка файлов в $PREFIX"
-mkdir -p "$BIN_DIR" "$ICON_DIR" "$DESKTOP_DIR"
+mkdir -p "$BIN_DIR" "$ICON_DIR" "$DESKTOP_DIR" "$SERVICEMENU_DIR"
 install -m 0755 target/release/nexoragrab "$BIN_DIR/nexoragrab"
 install -m 0644 icons/nexoragrab.svg "$ICON_DIR/$APP_ID.svg"
 install -m 0644 packaging/$APP_ID.desktop "$DESKTOP_DIR/$APP_ID.desktop"
+install -m 0644 packaging/nexoragrab-servicemenu.desktop "$SERVICEMENU_DIR/nexoragrab-servicemenu.desktop"
 
 # Обновить кэши иконок и меню (если утилиты доступны).
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q "$PREFIX/share/icons/hicolor" || true
