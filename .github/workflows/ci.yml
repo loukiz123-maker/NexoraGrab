@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+  issues: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -20,12 +24,49 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Юнит-тесты ядра
-        run: cargo test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test 2>&1 | tee test.log
 
       - name: Release-сборка
-        run: cargo build --release
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release 2>&1 | tee release.log
+
+      - name: Отчёт об ошибке (issue)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib
+          text = ""
+          for name in ("release.log", "test.log"):
+              p = pathlib.Path(name)
+              if p.exists() and p.stat().st_size > 0:
+                  text = p.read_text(errors="replace")
+                  break
+          lines = text.splitlines()
+          picked = []
+          for i, line in enumerate(lines):
+              if line.startswith("error") or line.lstrip().startswith("-->"):
+                  picked.extend(lines[i:i+3])
+              if len(picked) > 120:
+                  break
+          body = "\n".join(picked[:120]) if picked else "\n".join(lines[-60:])
+          pathlib.Path("ci-report.md").write_text(
+              "Сборка упала. Суть ошибок компиляции:\n\n```\n" + body[-6000:] + "\n```\n"
+          )
+          PYEOF
+          gh issue create \
+            --title "CI: ошибки сборки (run ${{ github.run_id }})" \
+            --body-file ci-report.md \
+            --repo "${{ github.repository }}"
 
       - name: Сохранить бинарник и Cargo.lock
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: nexoragrab-linux-x86_64
