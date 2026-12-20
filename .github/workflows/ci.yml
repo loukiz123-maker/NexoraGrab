@@ -29,6 +29,17 @@ jobs:
           set -o pipefail
           cargo test 2>&1 | tee test.log
 
+      - name: Сквозной тест с настоящим yt-dlp (локальный HTTP-сервер)
+        shell: bash
+        run: |
+          set -o pipefail
+          pip install --break-system-packages -q yt-dlp
+          mkdir -p /tmp/testd
+          python3 -c "import sys; sys.stdout.buffer.write(b'\x00\x00\x00\x18ftypmp42' + b'\x00' * 100000)" > /tmp/testd/sample.mp4
+          python3 -m http.server 18080 --directory /tmp/testd > /tmp/http.log 2>&1 &
+          sleep 1
+          NXG_REAL_YTDLP_TEST=1 NXG_TEST_URL=http://127.0.0.1:18080/sample.mp4 cargo test real_ytdlp_probe_and_download 2>&1 | tee real.log
+
       - name: Release-сборка
         shell: bash
         run: |
@@ -68,7 +79,7 @@ jobs:
           python3 - <<'PYEOF'
           import pathlib, re
           text = ""
-          for name in ("smoke.log", "release.log", "test.log"):
+          for name in ("smoke.log", "real.log", "release.log", "test.log"):
               p = pathlib.Path(name)
               if p.exists() and p.stat().st_size > 0:
                   text = p.read_text(errors="replace")
@@ -100,3 +111,84 @@ jobs:
           path: |
             target/release/nexoragrab
             Cargo.lock
+
+  arch:
+    name: Arch Linux (container)
+    runs-on: ubuntu-24.04
+    container: archlinux/archlinux:latest
+    steps:
+      - name: Зависимости Arch (pacman)
+        run: |
+          pacman -Sy --noconfirm --needed git base-devel rust pkgconf gtk4 yt-dlp ffmpeg xorg-server-xvfb
+
+      - name: Получить исходники
+        run: |
+          git clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" src
+          cd src && git log --oneline -1
+
+      - name: Установка через packaging/install.sh
+        shell: bash
+        run: |
+          set -o pipefail
+          cd src
+          PREFIX=/usr/local ./packaging/install.sh 2>&1 | tee install.log
+          test -x /usr/local/bin/nexoragrab
+          test -f /usr/local/share/applications/io.github.loukiz123maker.NexoraGrab.desktop
+          test -f /usr/local/share/icons/hicolor/scalable/apps/io.github.loukiz123maker.NexoraGrab.svg
+          test -f /usr/local/share/kio/servicemenus/nexoragrab-servicemenu.desktop
+          echo "INSTALL OK"
+
+      - name: Smoke под Xvfb с настоящим yt-dlp (Arch)
+        shell: bash
+        run: |
+          mkdir -p /tmp/testd
+          python3 -c "import sys; sys.stdout.buffer.write(b'\x00\x00\x00\x18ftypmp42' + b'\x00' * 100000)" > /tmp/testd/sample.mp4
+          python3 -m http.server 18080 --directory /tmp/testd > /tmp/http.log 2>&1 &
+          sleep 1
+          set +e
+          timeout 12 xvfb-run -a /usr/local/bin/nexoragrab "http://127.0.0.1:18080/sample.mp4" > smoke.log 2>&1
+          code=$?
+          if [ "$code" -eq 124 ] && ! grep -q panicked smoke.log; then
+            echo "ARCH SMOKE OK"
+          else
+            echo "ARCH SMOKE FAIL code=$code"
+            cat smoke.log
+            exit 1
+          fi
+
+      - name: Отчёт об ошибке Arch (issue через API)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, pathlib, re, urllib.request
+          chunks = []
+          for name in ("src/smoke.log", "smoke.log", "src/install.log", "install.log"):
+              p = pathlib.Path(name)
+              if p.exists() and p.stat().st_size > 0:
+                  text = re.sub(r"\x1b\[[0-9;]*m", "", p.read_text(errors="replace"))
+                  chunks.append(f"--- {name} ---\n" + "\n".join(text.splitlines()[-40:]))
+          body = "Arch-job упал.\n\n```\n" + "\n".join(chunks)[-6000:] + "\n```\n"
+          payload = json.dumps({
+              "title": f"CI Arch: ошибка сборки (run {os.environ.get('RUN_ID')})",
+              "body": body,
+          }).encode()
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{os.environ['GH_REPO']}/issues",
+              data=payload,
+              headers={
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+              },
+              method="POST",
+          )
+          try:
+              urllib.request.urlopen(req, timeout=30)
+              print("issue создан")
+          except Exception as e:
+              print(f"не удалось создать issue: {e}")
+          PYEOF

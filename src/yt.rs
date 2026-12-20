@@ -1542,6 +1542,55 @@ exit 0
         }
     }
 
+    /// Сквозной тест с настоящим yt-dlp против локального HTTP-сервера.
+    /// Работает только при NXG_REAL_YTDLP_TEST=1 (в CI); без переменной —
+    /// сразу возвращается (обычный `cargo test` остаётся быстрым и офлайн).
+    #[test]
+    fn real_ytdlp_probe_and_download() {
+        if std::env::var("NXG_REAL_YTDLP_TEST").ok().as_deref() != Some("1") {
+            return;
+        }
+        let ytdlp = std::env::var("NXG_YTDLP_BIN").unwrap_or_else(|_| "yt-dlp".to_string());
+        let url = std::env::var("NXG_TEST_URL")
+            .expect("NXG_TEST_URL должен указывать на тестовый медиафайл");
+        let dir = std::env::temp_dir()
+            .join(format!("nexoragrab-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let outcome = probe(&ytdlp, &url).expect("probe настоящим yt-dlp");
+        let info = match outcome {
+            ProbeOutcome::Single(info) => info,
+            other => panic!("ожидалось Single, получено: {other:?}"),
+        };
+        assert!(
+            !info.formats.is_empty(),
+            "у прямого медиа ожидается хотя бы один формат"
+        );
+
+        let spec = DownloadSpec {
+            ytdlp: ytdlp.clone(),
+            url: url.clone(),
+            dir: dir.clone(),
+            stem: sanitize_stem(&info.title),
+            selector: "best".to_string(),
+            extract_mp3: false,
+        };
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let outcome = run_download(
+            &spec,
+            Arc::new(AtomicBool::new(false)),
+            ev_tx,
+            Arc::new(Mutex::new(None)),
+        );
+        let file = outcome
+            .file
+            .unwrap_or_else(|| panic!("download не нашёл файл: {:?}", outcome.error));
+        let meta = std::fs::metadata(&file).expect("файл существует");
+        assert!(meta.len() > 0, "файл пустой");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn fake_probe_single_and_playlist() {
