@@ -49,7 +49,7 @@ jobs:
                   text = p.read_text(errors="replace")
                   break
           text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-        lines = text.splitlines()
+          lines = text.splitlines()
           picked = []
           for i, line in enumerate(lines):
               if line.startswith("error") or line.lstrip().startswith("-->"):
