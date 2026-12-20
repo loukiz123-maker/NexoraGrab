@@ -70,6 +70,11 @@ struct State {
     concurrency: usize,
     probe: Option<yt::ProbeInfo>,
     options: Vec<yt::FormatOption>,
+    playlist: Option<yt::PlaylistInfo>,
+    playlist_options: Vec<yt::FormatOption>,
+    playlist_checks: Vec<gtk4::CheckButton>,
+    initial_url: Option<String>,
+    updating: bool,
     probing: bool,
     deps_known: bool,
     ytdlp: Option<String>,
@@ -90,9 +95,15 @@ struct Ui {
     title_label: gtk4::Label,
     meta_label: gtk4::Label,
     format_dropdown: gtk4::DropDown,
+    format_row: gtk4::Box,
+    playlist_panel: gtk4::Box,
+    playlist_list: gtk4::ListBox,
+    playlist_dropdown: gtk4::DropDown,
+    playlist_download_btn: gtk4::Button,
     status_label: gtk4::Label,
     deps_label: gtk4::Label,
     deps_hint: gtk4::Label,
+    update_btn: gtk4::Button,
     tasks_box: gtk4::ListBox,
     concurrency_spin: gtk4::SpinButton,
     tx: mpsc::Sender<Msg>,
@@ -105,7 +116,10 @@ enum Msg {
         ffmpeg: Option<String>,
     },
     ProbeDone {
-        result: Result<yt::ProbeInfo, String>,
+        result: Result<yt::ProbeOutcome, String>,
+    },
+    YtdlpUpdateDone {
+        result: Result<String, String>,
     },
     Progress {
         id: u64,
@@ -216,6 +230,61 @@ fn refresh_controls(state: &State, ui: &Ui) {
         .unwrap_or(false);
     ui.download_btn
         .set_sensitive(deps_ready && !state.probing && has_option);
+    let playlist_ready = state.playlist.is_some()
+        && !state.playlist_options.is_empty()
+        && (ui.playlist_dropdown.selected() as usize) < state.playlist_options.len();
+    ui.playlist_download_btn
+        .set_sensitive(deps_ready && !state.probing && playlist_ready);
+    ui.update_btn.set_sensitive(deps_ready && !state.updating);
+}
+
+/// Текст строки зависимостей и подсказки (по версии yt-dlp и наличию FFmpeg).
+fn deps_texts(
+    ytdlp_version: Option<&str>,
+    has_ytdlp: bool,
+    ffmpeg_version: Option<&str>,
+) -> (String, String) {
+    let mut deps_text = String::new();
+    let mut hint = String::new();
+    if has_ytdlp {
+        match ytdlp_version {
+            Some(v) => deps_text.push_str(&format!("yt-dlp {v} установлен")),
+            None => deps_text.push_str("yt-dlp установлен"),
+        }
+    } else {
+        deps_text.push_str("yt-dlp НЕ найден");
+        hint.push_str(
+            "Для работы нужен yt-dlp: sudo pacman -S yt-dlp (пакет есть в репозиториях CachyOS). ",
+        );
+    }
+    deps_text.push_str(" · ");
+    match ffmpeg_version {
+        Some(v) => deps_text.push_str(&format!("FFmpeg {v} установлен")),
+        None => {
+            deps_text.push_str("FFmpeg НЕ найден");
+            hint.push_str(
+                "Для объединения видео+звука и конвертации в MP3 нужен FFmpeg: sudo pacman -S ffmpeg.",
+            );
+        }
+    }
+    (deps_text, hint)
+}
+
+fn apply_deps_labels(ui: &Ui, has_ytdlp: bool, has_ffmpeg: bool, text: &str, hint: &str) {
+    ui.deps_label.set_text(text);
+    ui.deps_label.remove_css_class("nx-error");
+    ui.deps_label.remove_css_class("nx-warn");
+    ui.deps_label.remove_css_class("nx-success");
+    ui.deps_label.add_css_class("nx-dim");
+    if !has_ytdlp {
+        ui.deps_label.add_css_class("nx-error");
+    } else if !has_ffmpeg {
+        ui.deps_label.add_css_class("nx-warn");
+    } else {
+        ui.deps_label.add_css_class("nx-success");
+    }
+    ui.deps_hint.set_text(hint.trim());
+    ui.deps_hint.set_visible(!hint.trim().is_empty());
 }
 
 fn open_with_xdg(path: &Path) {
@@ -541,6 +610,137 @@ fn rebuild_rows(state: &SharedState, ui: &Rc<Ui>) {
     }
 }
 
+fn set_playlist_dropdown(ui: &Ui, options: &[yt::FormatOption]) {
+    if options.is_empty() {
+        let list = gtk4::StringList::new(&["Нет доступных вариантов"]);
+        ui.playlist_dropdown.set_model(Some(&list));
+    } else {
+        let labels: Vec<String> = options.iter().map(|o| o.label.clone()).collect();
+        let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+        let list = gtk4::StringList::new(&refs);
+        ui.playlist_dropdown.set_model(Some(&list));
+    }
+    ui.playlist_dropdown.set_selected(0);
+}
+
+fn rebuild_playlist_rows(state: &SharedState, ui: &Rc<Ui>) {
+    let mut st = state.borrow_mut();
+    while let Some(child) = ui.playlist_list.first_child() {
+        ui.playlist_list.remove(&child);
+    }
+    st.playlist_checks.clear();
+    let Some(playlist) = st.playlist.clone() else {
+        return;
+    };
+    for entry in &playlist.entries {
+        let dur = entry.duration.map(yt::format_duration).unwrap_or_default();
+        let label = if dur.is_empty() {
+            entry.title.clone()
+        } else {
+            format!("{} · {dur}", entry.title)
+        };
+        let check = gtk4::CheckButton::builder().label(&label).active(true).build();
+        let row = gtk4::ListBoxRow::builder().child(&check).build();
+        ui.playlist_list.append(&row);
+        st.playlist_checks.push(check);
+    }
+}
+
+/// Добавляет одну задачу в очередь (общий путь для одиночного видео и плейлиста).
+fn add_task(
+    state: &SharedState,
+    title: &str,
+    url: &str,
+    option: &yt::FormatOption,
+) -> Result<(), String> {
+    let (dir, ytdlp_path) = {
+        let st = state.borrow();
+        (
+            st.download_dir.clone(),
+            st.ytdlp.clone().unwrap_or_else(|| "yt-dlp".to_string()),
+        )
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Не удалось создать папку загрузки {}: {e}", dir.display()))?;
+    let stem = yt::unique_stem(&dir, title);
+    let spec = yt::DownloadSpec {
+        ytdlp: ytdlp_path,
+        url: url.to_string(),
+        dir: dir.clone(),
+        stem,
+        selector: option.selector.clone(),
+        extract_mp3: option.extract_mp3,
+    };
+    let mut st = state.borrow_mut();
+    let id = st.next_id;
+    st.next_id += 1;
+    st.tasks.push(Task {
+        id,
+        title: title.to_string(),
+        url_display: yt::redact_url(url),
+        kind_label: option.label.clone(),
+        status: TaskStatus::Queued,
+        progress: -1.0,
+        speed: String::new(),
+        eta: String::new(),
+        file: None,
+        dir,
+        message: String::new(),
+        spec,
+    });
+    Ok(())
+}
+
+fn enqueue_playlist_download(state: &SharedState, ui: &Rc<Ui>) {
+    let (entries, actives, option) = {
+        let st = state.borrow();
+        let Some(playlist) = &st.playlist else {
+            set_status(ui, "Плейлист не загружен.", StatusKind::Error);
+            return;
+        };
+        let index = ui.playlist_dropdown.selected() as usize;
+        let Some(option) = st.playlist_options.get(index).cloned() else {
+            set_status(ui, "Выберите формат для плейлиста.", StatusKind::Error);
+            return;
+        };
+        let actives: Vec<bool> = st.playlist_checks.iter().map(|c| c.is_active()).collect();
+        (playlist.entries.clone(), actives, option)
+    };
+
+    let mut added = 0usize;
+    let mut first_error: Option<String> = None;
+    for (entry, active) in entries.iter().zip(actives.iter()) {
+        if !active {
+            continue;
+        }
+        match add_task(state, &entry.title, &entry.url, &option) {
+            Ok(()) => added += 1,
+            Err(message) => {
+                if first_error.is_none() {
+                    first_error = Some(message);
+                }
+            }
+        }
+    }
+    if added > 0 {
+        rebuild_rows(state, ui);
+        scheduler(state, ui);
+        set_status(
+            ui,
+            &format!("В очередь добавлено записей: {added}."),
+            StatusKind::Ok,
+        );
+    } else if let Some(message) = first_error {
+        set_status(ui, &message, StatusKind::Error);
+    } else {
+        set_status(
+            ui,
+            "Не выбрано ни одной записи плейлиста.",
+            StatusKind::Error,
+        );
+    }
+}
+
 fn fill_options(state: &mut State, ui: &Ui, info: &yt::ProbeInfo, options: Vec<yt::FormatOption>) {
     ui.title_label.set_text(&info.title);
     ui.title_label.set_visible(true);
@@ -567,68 +767,93 @@ fn fill_options(state: &mut State, ui: &Ui, info: &yt::ProbeInfo, options: Vec<y
 fn handle_msg(state: &SharedState, ui: &Rc<Ui>, msg: Msg) {
     match msg {
         Msg::DepsDone { ytdlp, ffmpeg } => {
-            let probe_snapshot = {
+            let (probe_snapshot, has_playlist) = {
                 let mut st = state.borrow_mut();
                 st.deps_known = true;
                 st.ytdlp = ytdlp.as_ref().map(|(p, _)| p.clone());
                 st.ytdlp_version = ytdlp.as_ref().map(|(_, v)| v.clone());
                 st.ffmpeg = ffmpeg.clone();
-                st.probe.clone()
+                (st.probe.clone(), st.playlist.is_some())
             };
 
-            let mut deps_text = String::new();
-            let mut hint = String::new();
-            match &ytdlp {
-                Some((_, version)) => deps_text.push_str(&format!("yt-dlp {version} установлен")),
-                None => {
-                    deps_text.push_str("yt-dlp НЕ найден");
-                    hint.push_str(
-                        "Для работы нужен yt-dlp: sudo pacman -S yt-dlp (пакет есть в репозиториях CachyOS). ",
-                    );
-                }
-            }
-            deps_text.push_str(" · ");
-            match &ffmpeg {
-                Some(v) => deps_text.push_str(&format!("FFmpeg {v} установлен")),
-                None => {
-                    deps_text.push_str("FFmpeg НЕ найден");
-                    hint.push_str(
-                        "Для объединения видео+звука и конвертации в MP3 нужен FFmpeg: sudo pacman -S ffmpeg.",
-                    );
-                }
-            }
-            ui.deps_label.set_text(&deps_text);
-            ui.deps_label.remove_css_class("nx-error");
-            ui.deps_label.remove_css_class("nx-warn");
-            ui.deps_label.remove_css_class("nx-success");
-            ui.deps_label.add_css_class("nx-dim");
-            if ytdlp.is_none() {
-                ui.deps_label.add_css_class("nx-error");
-            } else if ffmpeg.is_none() {
-                ui.deps_label.add_css_class("nx-warn");
-            } else {
-                ui.deps_label.add_css_class("nx-success");
-            }
-            ui.deps_hint.set_text(hint.trim());
-            ui.deps_hint.set_visible(!hint.trim().is_empty());
+            let (deps_text, hint) = deps_texts(
+                ytdlp.as_ref().map(|(_, v)| v.as_str()),
+                ytdlp.is_some(),
+                ffmpeg.as_deref(),
+            );
+            apply_deps_labels(ui, ytdlp.is_some(), ffmpeg.is_some(), &deps_text, &hint);
 
             if let Some(probe_info) = probe_snapshot {
                 let options = yt::build_options(&probe_info.formats, ffmpeg.is_some());
                 let mut st = state.borrow_mut();
                 fill_options(&mut st, ui, &probe_info, options);
             }
+            if has_playlist {
+                let options = yt::build_playlist_options(ffmpeg.is_some());
+                set_playlist_dropdown(ui, &options);
+                let mut st = state.borrow_mut();
+                st.playlist_options = options;
+            }
+            refresh_controls(&state.borrow(), ui);
+
+            // Ссылка, переданная при запуске (CLI / «открыть с помощью»):
+            // автоматически проверяем её, когда yt-dlp найден.
+            let pending = {
+                let mut st = state.borrow_mut();
+                st.initial_url.take()
+            };
+            if pending.is_some() && state.borrow().ytdlp.is_some() {
+                start_probe(state, ui);
+            }
+        }
+        Msg::YtdlpUpdateDone { result } => {
+            {
+                let mut st = state.borrow_mut();
+                st.updating = false;
+                if let Ok(version) = &result {
+                    st.ytdlp_version = Some(version.clone());
+                }
+            }
+            match result {
+                Ok(version) => {
+                    let (text, hint) = {
+                        let st = state.borrow();
+                        deps_texts(
+                            Some(&version),
+                            st.ytdlp.is_some(),
+                            st.ffmpeg.as_deref(),
+                        )
+                    };
+                    let has_ffmpeg = state.borrow().ffmpeg.is_some();
+                    apply_deps_labels(ui, true, has_ffmpeg, &text, &hint);
+                    set_status(
+                        ui,
+                        &format!("yt-dlp обновлён до версии {version}."),
+                        StatusKind::Ok,
+                    );
+                }
+                Err(message) => {
+                    set_status(ui, &message, StatusKind::Error);
+                }
+            }
             refresh_controls(&state.borrow(), ui);
         }
         Msg::ProbeDone { result } => {
             match result {
-                Ok(info) => {
+                Ok(yt::ProbeOutcome::Single(info)) => {
                     let has_ffmpeg = state.borrow().ffmpeg.is_some();
                     let options = yt::build_options(&info.formats, has_ffmpeg);
                     {
                         let mut st = state.borrow_mut();
                         st.probing = false;
+                        st.playlist = None;
+                        st.playlist_options.clear();
+                        st.playlist_checks.clear();
                         fill_options(&mut st, ui, &info, options);
                     }
+                    ui.playlist_panel.set_visible(false);
+                    ui.format_row.set_visible(true);
+                    ui.download_btn.set_visible(true);
                     let meta_parts: Vec<String> = vec![
                         info.uploader.clone().unwrap_or_default(),
                         info.duration.map(yt::format_duration).unwrap_or_default(),
@@ -644,13 +869,50 @@ fn handle_msg(state: &SharedState, ui: &Rc<Ui>, msg: Msg) {
                         StatusKind::Ok,
                     );
                 }
+                Ok(yt::ProbeOutcome::Playlist(info)) => {
+                    let has_ffmpeg = state.borrow().ffmpeg.is_some();
+                    let options = yt::build_playlist_options(has_ffmpeg);
+                    {
+                        let mut st = state.borrow_mut();
+                        st.probing = false;
+                        st.probe = None;
+                        st.options.clear();
+                        st.playlist_options = options.clone();
+                        st.playlist = Some(info.clone());
+                    }
+                    set_playlist_dropdown(ui, &options);
+                    rebuild_playlist_rows(state, ui);
+                    let title = info
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| "Плейлист".to_string());
+                    ui.title_label.set_text(&title);
+                    ui.title_label.set_visible(true);
+                    ui.meta_label
+                        .set_text(&format!("Плейлист · {} записей", info.entries.len()));
+                    ui.meta_label.set_visible(true);
+                    ui.playlist_panel.set_visible(true);
+                    ui.format_row.set_visible(false);
+                    ui.download_btn.set_visible(false);
+                    set_status(
+                        ui,
+                        "Это плейлист. Отметьте нужные записи, выберите формат и нажмите «Скачать выбранные».",
+                        StatusKind::Ok,
+                    );
+                }
                 Err(message) => {
                     {
                         let mut st = state.borrow_mut();
                         st.probing = false;
                         st.probe = None;
                         st.options.clear();
+                        st.playlist = None;
+                        st.playlist_options.clear();
+                        st.playlist_checks.clear();
                     }
+                    ui.playlist_panel.set_visible(false);
+                    ui.format_row.set_visible(true);
+                    ui.download_btn.set_visible(true);
                     set_status(ui, &message, StatusKind::Error);
                 }
             }
@@ -751,7 +1013,7 @@ fn load_css() {
     }
 }
 
-fn build_ui(app: &Application) {
+fn build_ui(app: &Application, initial_url: Option<String>) {
     let (initial_dir, initial_concurrency) = load_settings();
 
     let window = ApplicationWindow::builder()
@@ -859,6 +1121,51 @@ fn build_ui(app: &Application) {
         .build();
     deps_hint.add_css_class("nx-warn");
 
+    // Панель плейлиста (показывается только для плейлистов).
+    let playlist_list = gtk4::ListBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    let playlist_scroll = gtk4::ScrolledWindow::builder()
+        .hexpand(true)
+        .child(&playlist_list)
+        .build();
+    playlist_scroll.set_min_content_height(150);
+    let playlist_placeholder = gtk4::StringList::new(&["Сначала нажмите «Проверить»"]);
+    let playlist_dropdown = gtk4::DropDown::builder()
+        .model(&playlist_placeholder)
+        .hexpand(true)
+        .build();
+    let playlist_download_btn = gtk4::Button::with_label("Скачать выбранные");
+    playlist_download_btn.add_css_class("suggested-action");
+    let playlist_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    playlist_row.append(&playlist_dropdown);
+    playlist_row.append(&playlist_download_btn);
+    let playlist_panel = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(6)
+        .visible(false)
+        .build();
+    playlist_panel.append(&playlist_scroll);
+    playlist_panel.append(&playlist_row);
+
+    // Строка зависимостей с кнопкой обновления yt-dlp.
+    let update_btn = gtk4::Button::with_label("Обновить yt-dlp");
+    update_btn.set_tooltip_text(Some(
+        "Запустить yt-dlp --update. Для системного пакета может потребоваться обновление через pacman",
+    ));
+    deps_label.set_hexpand(true);
+    let deps_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    deps_row.append(&deps_label);
+    deps_row.append(&update_btn);
+
     let tasks_heading = gtk4::Label::builder()
         .label("Очередь загрузок")
         .xalign(0.0)
@@ -891,9 +1198,10 @@ fn build_ui(app: &Application) {
     root.append(&title_label);
     root.append(&meta_label);
     root.append(&format_row);
+    root.append(&playlist_panel);
     root.append(&folder_row);
     root.append(&status_label);
-    root.append(&deps_label);
+    root.append(&deps_row);
     root.append(&deps_hint);
     root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
     root.append(&tasks_heading);
@@ -912,6 +1220,11 @@ fn build_ui(app: &Application) {
         concurrency: initial_concurrency,
         probe: None,
         options: Vec::new(),
+        playlist: None,
+        playlist_options: Vec::new(),
+        playlist_checks: Vec::new(),
+        initial_url: initial_url.clone(),
+        updating: false,
         probing: false,
         deps_known: false,
         ytdlp: None,
@@ -930,13 +1243,26 @@ fn build_ui(app: &Application) {
         title_label,
         meta_label,
         format_dropdown,
+        format_row,
+        playlist_panel,
+        playlist_list,
+        playlist_dropdown,
+        playlist_download_btn,
         status_label,
         deps_label,
         deps_hint,
+        update_btn,
         tasks_box,
         concurrency_spin,
         tx,
     });
+
+    // Ссылка из аргумента запуска (CLI / «открыть с помощью»):
+    // поле заполняется сразу, проверка стартует автоматически после
+    // определения зависимостей (см. обработчик DepsDone).
+    if let Some(url) = &initial_url {
+        ui.url_entry.set_text(url);
+    }
 
     // Периодический опрос канала сообщений (UI не блокируется).
     {
@@ -996,15 +1322,24 @@ fn build_ui(app: &Application) {
         let state_c = state.clone();
         let ui_c = ui.clone();
         ui.url_entry.connect_changed(move |_| {
-            let has_probe = state_c.borrow().probe.is_some();
-            if has_probe {
+            let has_result = {
+                let st = state_c.borrow();
+                st.probe.is_some() || st.playlist.is_some()
+            };
+            if has_result {
                 {
                     let mut st = state_c.borrow_mut();
                     st.probe = None;
                     st.options.clear();
+                    st.playlist = None;
+                    st.playlist_options.clear();
+                    st.playlist_checks.clear();
                 }
                 ui_c.title_label.set_visible(false);
                 ui_c.meta_label.set_visible(false);
+                ui_c.playlist_panel.set_visible(false);
+                ui_c.format_row.set_visible(true);
+                ui_c.download_btn.set_visible(true);
                 let list = gtk4::StringList::new(&["Сначала нажмите «Проверить»"]);
                 ui_c.format_dropdown.set_model(Some(&list));
                 ui_c.format_dropdown.set_selected(0);
@@ -1023,6 +1358,52 @@ fn build_ui(app: &Application) {
         let ui_c = ui.clone();
         ui.download_btn.connect_clicked(move |_| {
             enqueue_download(&state_c, &ui_c);
+        });
+    }
+    // Кнопка «Скачать выбранные» для плейлиста.
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        ui.playlist_download_btn.connect_clicked(move |_| {
+            enqueue_playlist_download(&state_c, &ui_c);
+        });
+    }
+    // Кнопка «Обновить yt-dlp».
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        ui.update_btn.connect_clicked(move |_| {
+            let ytdlp = {
+                let mut st = state_c.borrow_mut();
+                if st.updating {
+                    return;
+                }
+                match &st.ytdlp {
+                    Some(p) => {
+                        st.updating = true;
+                        p.clone()
+                    }
+                    None => {
+                        set_status(
+                            &ui_c,
+                            "yt-dlp не найден — обновлять нечего. Установка: sudo pacman -S yt-dlp",
+                            StatusKind::Error,
+                        );
+                        return;
+                    }
+                }
+            };
+            set_status(
+                &ui_c,
+                "Обновляем yt-dlp… Это может занять до нескольких минут.",
+                StatusKind::Info,
+            );
+            refresh_controls(&state_c.borrow(), &ui_c);
+            let tx = ui_c.tx.clone();
+            std::thread::spawn(move || {
+                let result = yt::update_ytdlp(&ytdlp);
+                let _ = tx.send(Msg::YtdlpUpdateDone { result });
+            });
         });
     }
     // Выбор папки.
@@ -1149,7 +1530,7 @@ fn start_probe(state: &SharedState, ui: &Rc<Ui>) {
 }
 
 fn enqueue_download(state: &SharedState, ui: &Rc<Ui>) {
-    let (probe_info, option, dir, ytdlp_path) = {
+    let (probe_info, option) = {
         let st = state.borrow();
         let Some(info) = st.probe.clone() else {
             set_status(ui, "Сначала нажмите «Проверить».", StatusKind::Error);
@@ -1160,64 +1541,33 @@ fn enqueue_download(state: &SharedState, ui: &Rc<Ui>) {
             set_status(ui, "Выберите формат загрузки.", StatusKind::Error);
             return;
         };
-        (
-            info,
-            option,
-            st.download_dir.clone(),
-            st.ytdlp.clone().unwrap_or_else(|| "yt-dlp".to_string()),
-        )
+        (info, option)
     };
 
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        set_status(
-            ui,
-            &format!("Не удалось создать папку загрузки {}: {e}", dir.display()),
-            StatusKind::Error,
-        );
-        return;
+    match add_task(state, &probe_info.title, &probe_info.url, &option) {
+        Ok(()) => {
+            rebuild_rows(state, ui);
+            set_status(
+                ui,
+                &format!("«{}» добавлено в очередь.", probe_info.title),
+                StatusKind::Ok,
+            );
+            scheduler(state, ui);
+        }
+        Err(message) => set_status(ui, &message, StatusKind::Error),
     }
-    let stem = yt::unique_stem(&dir, &probe_info.title);
-    let spec = yt::DownloadSpec {
-        ytdlp: ytdlp_path,
-        url: probe_info.url.clone(),
-        dir: dir.clone(),
-        stem,
-        selector: option.selector.clone(),
-        extract_mp3: option.extract_mp3,
-    };
-    {
-        let mut st = state.borrow_mut();
-        let id = st.next_id;
-        st.next_id += 1;
-        st.tasks.push(Task {
-            id,
-            title: probe_info.title.clone(),
-            url_display: yt::redact_url(&probe_info.url),
-            kind_label: option.label.clone(),
-            status: TaskStatus::Queued,
-            progress: -1.0,
-            speed: String::new(),
-            eta: String::new(),
-            file: None,
-            dir,
-            message: String::new(),
-            spec,
-        });
-    }
-    rebuild_rows(state, ui);
-    set_status(
-        ui,
-        &format!("«{}» добавлено в очередь.", probe_info.title),
-        StatusKind::Ok,
-    );
-    scheduler(state, ui);
 }
 
 fn main() -> glib::ExitCode {
+    // Необязательный аргумент: ссылка или путь к файлу со ссылкой
+    // (для запуска из оболочки и пункта «открыть с помощью» в KDE).
+    let initial_url = std::env::args()
+        .nth(1)
+        .and_then(|arg| yt::resolve_initial_arg(&arg));
     let app = Application::builder().application_id(APP_ID).build();
-    app.connect_activate(|app| {
+    app.connect_activate(move |app| {
         load_css();
-        build_ui(app);
+        build_ui(app, initial_url.clone());
     });
     app.run()
 }

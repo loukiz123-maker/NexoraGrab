@@ -315,10 +315,31 @@ pub struct ProbeInfo {
     pub url: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct PlaylistEntry {
+    pub title: String,
+    pub url: String,
+    pub duration: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaylistInfo {
+    pub title: Option<String>,
+    pub entries: Vec<PlaylistEntry>,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProbeOutcome {
+    Single(ProbeInfo),
+    Playlist(PlaylistInfo),
+}
+
 pub fn probe_args(url: &str) -> Vec<String> {
+    // Без --no-playlist: одна и та же команда определяет и одиночное
+    // видео, и плейлист (по полю entries в JSON).
     vec![
         "--dump-single-json".to_string(),
-        "--no-playlist".to_string(),
         "--no-warnings".to_string(),
         "--".to_string(),
         url.to_string(),
@@ -348,36 +369,70 @@ fn parse_format(v: &json::Value) -> Option<FormatInfo> {
     })
 }
 
-/// Получает информацию о видео/аудио через `yt-dlp --dump-single-json`.
-/// Блокирующая операция — вызывайте в отдельном потоке.
-pub fn probe(ytdlp: &str, url: &str) -> Result<ProbeInfo, String> {
+fn parse_playlist_entry(v: &json::Value) -> Option<PlaylistEntry> {
+    let url = json_str(v, "url")
+        .or_else(|| json_str(v, "webpage_url"))
+        .filter(|u| validate_url(u).is_ok())
+        .or_else(|| {
+            json_str(v, "id").map(|id| format!("https://www.youtube.com/watch?v={id}"))
+        })?;
+    let title = json_str(v, "title")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Без названия".to_string());
+    Some(PlaylistEntry {
+        title,
+        url,
+        duration: json_num(v, "duration"),
+    })
+}
+
+/// Получает информацию об источнике через `yt-dlp --dump-single-json`.
+/// Возвращает либо одиночное видео/аудио с форматами, либо плейлист
+/// со списком записей. Блокирующая операция — вызывайте в отдельном потоке.
+pub fn probe(ytdlp: &str, url: &str) -> Result<ProbeOutcome, String> {
     let validated = validate_url(url)?;
     let args = probe_args(&validated);
-    let out = run_with_timeout(ytdlp, &args, Duration::from_secs(90))?;
+    let out = run_with_timeout(ytdlp, &args, Duration::from_secs(120))?;
     if !out.success {
         let tail = format!("{}\n{}", out.stderr, out.stdout);
         return Err(explain_error(&tail));
     }
     let value = json::parse_first(&out.stdout)
         .map_err(|e| format!("yt-dlp вернул непонятный ответ: {e}"))?;
+
+    // Плейлист: есть непустой entries и нет собственных formats.
+    let entries_arr = value.get("entries").and_then(json::Value::as_arr);
+    let formats_arr = value.get("formats").and_then(json::Value::as_arr);
+    let type_is_playlist = json_str(&value, "_type").as_deref() == Some("playlist");
+    if type_is_playlist || (entries_arr.map(|a| !a.is_empty()).unwrap_or(false) && formats_arr.map(|a| a.is_empty()).unwrap_or(true)) {
+        let entries: Vec<PlaylistEntry> = entries_arr
+            .map(|arr| arr.iter().filter_map(parse_playlist_entry).collect())
+            .unwrap_or_default();
+        if !entries.is_empty() {
+            return Ok(ProbeOutcome::Playlist(PlaylistInfo {
+                title: json_str(&value, "title").filter(|s| !s.trim().is_empty()),
+                entries,
+                url: validated,
+            }));
+        }
+    }
+
     let title = json_str(&value, "title")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Без названия".to_string());
     let uploader = json_str(&value, "uploader")
         .or_else(|| json_str(&value, "channel"))
         .filter(|s| !s.trim().is_empty());
-    let formats = value
-        .get("formats")
-        .and_then(json::Value::as_arr)
+    let formats = formats_arr
         .map(|arr| arr.iter().filter_map(parse_format).collect())
         .unwrap_or_default();
-    Ok(ProbeInfo {
+    Ok(ProbeOutcome::Single(ProbeInfo {
         title,
         uploader,
         duration: json_num(&value, "duration"),
         formats,
         url: validated,
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -486,6 +541,109 @@ pub fn build_options(formats: &[FormatInfo], has_ffmpeg: bool) -> Vec<FormatOpti
     }
 
     options
+}
+
+/// Глобальные варианты формата для плейлиста: один селектор применяется
+/// к каждой записи по отдельности (с откатом к лучшему доступному).
+/// Честные подписи: высота — верхняя граница, а не обещание качества.
+pub fn build_playlist_options(has_ffmpeg: bool) -> Vec<FormatOption> {
+    let mut options = vec![FormatOption {
+        label: "Лучшее доступное для каждой записи".to_string(),
+        selector: "bv*+ba/best".to_string(),
+        extract_mp3: false,
+    }];
+    for cap in [2160, 1440, 1080, 720, 480] {
+        options.push(FormatOption {
+            label: format!("Видео не выше {cap}p (если доступно)"),
+            selector: format!("bv*[height<={cap}]+ba/bv*+ba/best"),
+            extract_mp3: false,
+        });
+    }
+    options.push(FormatOption {
+        label: "Аудио (лучшее для каждой записи)".to_string(),
+        selector: "ba".to_string(),
+        extract_mp3: false,
+    });
+    if has_ffmpeg {
+        options.push(FormatOption {
+            label: "Аудио MP3 (конвертация через FFmpeg)".to_string(),
+            selector: "ba".to_string(),
+            extract_mp3: true,
+        });
+    }
+    options
+}
+
+// ---------------------------------------------------------------------------
+// Обновление yt-dlp
+// ---------------------------------------------------------------------------
+
+/// Понятное объяснение неудачного обновления yt-dlp.
+pub fn explain_update_error(tail: &str) -> String {
+    let lower = tail.to_ascii_lowercase();
+    if lower.contains("read-only")
+        || lower.contains("readonly")
+        || lower.contains("permission denied")
+        || lower.contains("not a standalone")
+        || lower.contains("/usr/")
+    {
+        return "yt-dlp установлен как системный пакет и не обновляется сам по себе. \
+                Обновите его через пакетный менеджер: sudo pacman -Syu yt-dlp"
+            .to_string();
+    }
+    if lower.contains("urlopen error")
+        || lower.contains("timed out")
+        || lower.contains("connection")
+        || lower.contains("network")
+    {
+        return "Не удалось обновить yt-dlp: проблема с сетью. Проверьте интернет-соединение и попробуйте снова."
+            .to_string();
+    }
+    explain_error(tail)
+}
+
+/// Запускает `yt-dlp --update` в фоне (вызывающий поток блокируется).
+/// Возвращает новую версию при успехе.
+pub fn update_ytdlp(ytdlp: &str) -> Result<String, String> {
+    let out = run_with_timeout(ytdlp, &["--update".to_string()], Duration::from_secs(240))?;
+    if out.success {
+        detect_tool(ytdlp).ok_or_else(|| {
+            "yt-dlp обновлён, но его версию не удалось определить.".to_string()
+        })
+    } else {
+        let tail = format!("{}\n{}", out.stdout, out.stderr);
+        Err(explain_update_error(&tail))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Начальная ссылка из аргумента командной строки / файла
+// ---------------------------------------------------------------------------
+
+/// Ищет первую подходящую http/https-строку в тексте (для файлов .txt/.url).
+pub fn extract_url_from_text(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let cleaned = token.trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>' || c == ',');
+        if let Ok(url) = validate_url(cleaned) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// Разрешает аргумент командной строки: сама ссылка либо путь к файлу,
+/// содержащему ссылку (для интеграции «открыть с помощью» в файловых менеджерах).
+pub fn resolve_initial_arg(arg: &str) -> Option<String> {
+    if let Ok(url) = validate_url(arg) {
+        return Some(url);
+    }
+    let path = Path::new(arg);
+    if path.is_file() {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return extract_url_from_text(&text);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1168,5 +1326,234 @@ mod tests {
         assert_eq!(format_duration(65.0), "1:05");
         assert_eq!(format_duration(3661.0), "1:01:01");
         assert_eq!(format_duration(0.0), "0:00");
+    }
+
+    #[test]
+    fn playlist_options_are_honest() {
+        let opts = build_playlist_options(false);
+        assert!(opts.iter().any(|o| o.selector == "bv*+ba/best"));
+        assert!(opts
+            .iter()
+            .any(|o| o.selector.contains("height<=1080") && o.label.contains("1080")));
+        assert!(!opts.iter().any(|o| o.extract_mp3));
+        let opts2 = build_playlist_options(true);
+        assert!(opts2.iter().any(|o| o.extract_mp3));
+    }
+
+    #[test]
+    fn extracts_url_from_text_and_file() {
+        let text = "заметки\nсмотри: https://example.com/watch?v=42 тут\n";
+        assert_eq!(
+            extract_url_from_text(text),
+            Some("https://example.com/watch?v=42".to_string())
+        );
+        assert_eq!(extract_url_from_text("нет ссылок здесь"), None);
+        assert_eq!(
+            resolve_initial_arg("https://example.com/v"),
+            Some("https://example.com/v".to_string())
+        );
+        assert_eq!(resolve_initial_arg("--help"), None);
+        assert_eq!(resolve_initial_arg("/nonexistent/path/file.txt"), None);
+
+        let dir = std::env::temp_dir().join(format!("nexoragrab-test-arg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("link.txt");
+        std::fs::write(&file, "первая строка\nhttps://example.com/from-file\n").unwrap();
+        assert_eq!(
+            resolve_initial_arg(&file.to_string_lossy()),
+            Some("https://example.com/from-file".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explains_update_errors() {
+        let msg = explain_update_error("ERROR: unable to write to read-only file system");
+        assert!(msg.contains("pacman"));
+        let msg2 = explain_update_error("ERROR: urlopen error timed out");
+        assert!(msg2.contains("сетью"));
+    }
+
+    // -- Интеграционные тесты с фейковым yt-dlp (только Unix) ---------------
+
+    #[cfg(unix)]
+    fn fake_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nexoragrab-fake-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn write_fake_ytdlp(dir: &Path, mode: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!(
+            r#"#!/bin/sh
+MODE="{mode}"
+for a in "$@"; do
+  if [ "$a" = "--version" ]; then echo "2025.01.01"; exit 0; fi
+  if [ "$a" = "--update" ]; then
+    if [ "$MODE" = "update_fail" ]; then echo "ERROR: read-only file system" >&2; exit 1; fi
+    echo "yt-dlp is up to date (2025.01.01)"; exit 0
+  fi
+  if [ "$a" = "--dump-single-json" ]; then
+    if [ "$MODE" = "probe_playlist" ]; then
+      cat <<'JSON'
+{{"_type":"playlist","title":"Мой плейлист","entries":[{{"id":"v1","title":"Первое видео","url":"https://example.com/watch?v=1","duration":61}},{{"id":"v2","title":"Второе аудио","url":"https://example.com/watch?v=2","duration":32}}]}}
+JSON
+    else
+      cat <<'JSON'
+{{"id":"abc","title":"Тестовое видео","uploader":"Канал","duration":125.0,"formats":[{{"format_id":"137","ext":"mp4","width":1920,"height":1080,"vcodec":"avc1","acodec":"none","tbr":2500}},{{"format_id":"140","ext":"m4a","vcodec":"none","acodec":"aac","abr":128}}]}}
+JSON
+    fi
+    exit 0
+  fi
+done
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+out=$(printf %s "$out" | sed 's/%(ext)s/mp4/')
+mkdir -p "$(dirname "$out")"
+if [ "$MODE" = "download_fail" ]; then
+  echo "ERROR: Unsupported URL: https://example.com/x" >&2
+  exit 1
+fi
+printf '[download]  50.0%% of 10.00MiB at 1.00MiB/s ETA 00:01\n'
+if [ "$MODE" = "download_slow" ]; then
+  printf 'partial-data' > "$out.part"
+  while true; do sleep 1; done
+fi
+printf '[download] 100%% of 10.00MiB in 00:00:01\n'
+printf 'fake-video-bytes' > "$out"
+exit 0
+"#
+        );
+        let path = dir.join("yt-dlp-fake");
+        std::fs::write(&path, script).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn fake_spec(ytdlp: &Path, dir: &Path) -> DownloadSpec {
+        DownloadSpec {
+            ytdlp: ytdlp.to_string_lossy().into_owned(),
+            url: "https://example.com/watch?v=abc".to_string(),
+            dir: dir.to_path_buf(),
+            stem: "Видео".to_string(),
+            selector: "bv*+ba/best".to_string(),
+            extract_mp3: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_probe_single_and_playlist() {
+        let dir = fake_test_dir("probe");
+        let fake = write_fake_ytdlp(&dir, "probe_single");
+        match probe(&fake.to_string_lossy(), "https://example.com/watch?v=abc").unwrap() {
+            ProbeOutcome::Single(info) => {
+                assert_eq!(info.title, "Тестовое видео");
+                assert_eq!(info.formats.len(), 2);
+            }
+            other => panic!("ожидалось Single, получено: {other:?}"),
+        }
+        let fake_pl = write_fake_ytdlp(&dir, "probe_playlist");
+        match probe(&fake_pl.to_string_lossy(), "https://example.com/playlist?list=x").unwrap() {
+            ProbeOutcome::Playlist(info) => {
+                assert_eq!(info.title.as_deref(), Some("Мой плейлист"));
+                assert_eq!(info.entries.len(), 2);
+                assert_eq!(info.entries[0].url, "https://example.com/watch?v=1");
+            }
+            other => panic!("ожидался Playlist, получено: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_download_ok_and_fail() {
+        let dir = fake_test_dir("download");
+        let fake = write_fake_ytdlp(&dir, "download_ok");
+        let spec = fake_spec(&fake, &dir);
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let fractions = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let fractions_c = fractions.clone();
+        let drain = std::thread::spawn(move || {
+            for ev in ev_rx {
+                if let DlEvent::Progress { fraction, .. } = ev {
+                    fractions_c.lock().unwrap().push(fraction);
+                }
+            }
+        });
+        let outcome = run_download(
+            &spec,
+            Arc::new(AtomicBool::new(false)),
+            ev_tx,
+            Arc::new(Mutex::new(None)),
+        );
+        let _ = drain.join();
+        let file = outcome.file.expect("готовый файл должен найтись");
+        assert!(file.is_file());
+        assert_eq!(std::fs::read(&file).unwrap(), b"fake-video-bytes");
+        let got = fractions.lock().unwrap();
+        assert!(got.iter().any(|f| (*f - 0.5).abs() < 1e-9), "события прогресса: {got:?}");
+
+        let fake_fail = write_fake_ytdlp(&dir, "download_fail");
+        let spec_fail = fake_spec(&fake_fail, &dir);
+        let (ev_tx2, _ev_rx2) = mpsc::channel();
+        let outcome_fail = run_download(
+            &spec_fail,
+            Arc::new(AtomicBool::new(false)),
+            ev_tx2,
+            Arc::new(Mutex::new(None)),
+        );
+        assert!(outcome_fail.file.is_none());
+        assert!(outcome_fail
+            .error
+            .unwrap_or_default()
+            .contains("не поддерживается"));
+
+        let version = update_ytdlp(&fake.to_string_lossy()).unwrap();
+        assert_eq!(version, "2025.01.01");
+        let fake_upd = write_fake_ytdlp(&dir, "update_fail");
+        let err = update_ytdlp(&fake_upd.to_string_lossy()).unwrap_err();
+        assert!(err.contains("pacman"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_download_cancel_keeps_partial_note() {
+        let dir = fake_test_dir("cancel");
+        let fake = write_fake_ytdlp(&dir, "download_slow");
+        let spec = fake_spec(&fake, &dir);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let spec_c = spec.clone();
+        let cancel_c = cancel.clone();
+        let slot_c = slot.clone();
+        let worker = std::thread::spawn(move || {
+            run_download(&spec_c, cancel_c, ev_tx, slot_c)
+        });
+        std::thread::sleep(Duration::from_millis(900));
+        cancel.store(true, Ordering::SeqCst);
+        if let Some(child) = slot.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+        let outcome = worker.join().expect("рабочий поток завершился");
+        assert!(outcome.cancelled);
+        assert!(outcome.note.contains(".part"), "note: {}", outcome.note);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
