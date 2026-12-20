@@ -128,11 +128,12 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -o pipefail
           export GIT_TERMINAL_PROMPT=0
-          git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" src 2>&1 | tee clone.log
-          cd src && git log --oneline -1
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" src 2>&1 | tee clone.log
+          cd src && git fetch --depth 1 origin "$HEAD_SHA" && git checkout FETCH_HEAD && git log --oneline -1
 
       - name: Установка через packaging/install.sh
         shell: bash
