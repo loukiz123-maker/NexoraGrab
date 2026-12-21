@@ -1,0 +1,29 @@
+# NexoraGrab — сборка пакета Arch Linux / CachyOS из локального репозитория.
+# Использование:  cd packaging && makepkg -si
+# (makepkg должен запускаться вне корневой директории репозитория;
+#  пути ниже предполагают, что PKGBUILD лежит в packaging/, а исходники — на уровень выше.)
+
+pkgname=nexoragrab
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Загрузка видео и аудио через yt-dlp для KDE Plasma (при наличии права на загрузку)"
+arch=('x86_64')
+url="https://github.com/loukiz123-maker/NexoraGrab"
+license=('MIT')
+depends=('gtk4' 'yt-dlp' 'ffmpeg')
+makedepends=('rust' 'pkgconf')
+_appid="io.github.loukiz123maker.NexoraGrab"
+
+build() {
+    cd "$startdir/.."
+    cargo build --release --frozen 2>/dev/null || cargo build --release
+}
+
+package() {
+    cd "$startdir/.."
+    install -Dm755 target/release/nexoragrab "$pkgdir/usr/bin/nexoragrab"
+    install -Dm644 "icons/nexoragrab.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$_appid.svg"
+    install -Dm644 "packaging/$_appid.desktop" "$pkgdir/usr/share/applications/$_appid.desktop"
+    install -Dm644 "packaging/nexoragrab-servicemenu.desktop" "$pkgdir/usr/share/kio/servicemenus/nexoragrab-servicemenu.desktop"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE" 2>/dev/null || true
+}

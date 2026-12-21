@@ -1,0 +1,22 @@
+[package]
+name = "nexoragrab"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.92"
+description = "NexoraGrab — загрузка видео и аудио через yt-dlp (при наличии прав на загрузку)"
+license = "MIT"
+repository = "https://github.com/loukiz123-maker/NexoraGrab"
+
+[[bin]]
+name = "nexoragrab"
+path = "src/main.rs"
+
+[dependencies]
+# Единственная внешняя зависимость — GTK4. Всё остальное (JSON, запуск
+# yt-dlp, очередь загрузок) реализовано на стандартной библиотеке.
+# Фича v4_12 нужна для FileDialog (v4_10) и CssProvider::load_from_string (v4_12);
+# на CachyOS системный GTK 4.x заведомо свежее.
+gtk4 = { version = "0.11", features = ["v4_12"] }
+
+[profile.release]
+strip = true

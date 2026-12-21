@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=NexoraGrab
+GenericName=Загрузчик видео и аудио
+GenericName[en]=Video and audio downloader
+Comment=Скачивание видео и аудио через yt-dlp при наличии права на загрузку
+Comment[en]=Download video and audio with yt-dlp where you have the right to download
+Exec=nexoragrab
+Icon=io.github.loukiz123maker.NexoraGrab
+Terminal=false
+Categories=Network;FileTransfer;AudioVideo;
+Keywords=download;yt-dlp;video;audio;загрузка;видео;аудио;
+StartupWMClass=io.github.loukiz123maker.NexoraGrab
+StartupNotify=true
