@@ -7,6 +7,7 @@
 //! DRM и защита доступа ею не обходятся.
 
 mod json;
+mod tray;
 mod yt;
 
 use std::cell::RefCell;
@@ -85,6 +86,10 @@ struct State {
     ffmpeg: Option<String>,
     children: HashMap<u64, Arc<Mutex<Option<Child>>>>,
     cancels: HashMap<u64, Arc<AtomicBool>>,
+    history: Vec<yt::HistoryRecord>,
+    update_ready: Option<yt::ReleaseInfo>,
+    installing_update: bool,
+    tray: Option<tray::TrayItem>,
 }
 
 type SharedState = Rc<RefCell<State>>;
@@ -111,6 +116,10 @@ struct Ui {
     deps_hint: gtk4::Label,
     update_btn: gtk4::Button,
     app_update_btn: gtk4::Button,
+    history_btn: gtk4::Button,
+    history_panel: gtk4::Box,
+    history_list: gtk4::Box,
+    history_clear_btn: gtk4::Button,
     tasks_box: gtk4::ListBox,
     concurrency_spin: gtk4::SpinButton,
     tx: mpsc::Sender<Msg>,
@@ -129,7 +138,10 @@ enum Msg {
         result: Result<String, String>,
     },
     AppUpdateChecked {
-        result: Result<Option<String>, String>,
+        result: Result<yt::ReleaseInfo, String>,
+    },
+    AppUpdateInstalled {
+        result: Result<String, String>,
     },
     Progress {
         id: u64,
@@ -163,6 +175,26 @@ fn settings_path() -> Option<PathBuf> {
             .join("nexoragrab")
             .join("settings.conf"),
     )
+}
+
+fn history_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(
+        Path::new(&home)
+            .join(".config")
+            .join("nexoragrab")
+            .join("history.tsv"),
+    )
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return Some(Path::new(&xdg).join("nexoragrab"));
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    Some(Path::new(&home).join(".cache").join("nexoragrab"))
 }
 
 fn default_download_dir() -> PathBuf {
@@ -228,6 +260,74 @@ fn set_status(ui: &Ui, text: &str, kind: StatusKind) {
     label.set_text(text);
 }
 
+fn format_history_time(ts: i64) -> String {
+    glib::DateTime::from_unix_local(ts)
+        .and_then(|dt| dt.format("%d.%m.%Y %H:%M"))
+        .map(|s| s.to_string())
+        .unwrap_or_default()
+}
+
+fn rebuild_history_rows(ui: &Ui, records: &[yt::HistoryRecord]) {
+    while let Some(child) = ui.history_list.first_child() {
+        ui.history_list.remove(&child);
+    }
+    if records.is_empty() {
+        let label = gtk4::Label::builder()
+            .label("История пуста — завершённые загрузки появятся здесь.")
+            .xalign(0.0)
+            .build();
+        label.add_css_class("nx-dim");
+        ui.history_list.append(&label);
+        return;
+    }
+    for rec in records.iter().rev().take(50) {
+        let (mark, class) = match rec.state.as_str() {
+            "done" => ("✓", "nx-success"),
+            "failed" => ("✗", "nx-error"),
+            "cancelled" => ("↩", "nx-warn"),
+            _ => ("·", ""),
+        };
+        let text = format!(
+            "{}  {}  {} — {}",
+            format_history_time(rec.ts),
+            mark,
+            rec.title,
+            rec.path
+        );
+        let label = gtk4::Label::builder().xalign(0.0).build();
+        label.set_text(&text);
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        if !class.is_empty() {
+            label.add_css_class(class);
+        }
+        label.set_tooltip_text(Some(&format!("{}\n{}", rec.url, rec.path)));
+        ui.history_list.append(&label);
+    }
+}
+
+/// Обновляет подсказку трея по числу активных и стоящих в очереди задач.
+fn refresh_tray(state: &State) {
+    let Some(tray) = &state.tray else { return };
+    let running = state
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Running)
+        .count();
+    let queued = state
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Queued)
+        .count();
+    let text = if running > 0 {
+        format!("Активных загрузок: {running}")
+    } else if queued > 0 {
+        format!("В очереди: {queued}")
+    } else {
+        "Очередь пуста".to_string()
+    };
+    tray.set_tooltip_body(&text);
+}
+
 fn refresh_controls(state: &State, ui: &Ui) {
     let deps_ready = state.deps_known && state.ytdlp.is_some();
     ui.check_btn.set_sensitive(deps_ready && !state.probing);
@@ -246,7 +346,8 @@ fn refresh_controls(state: &State, ui: &Ui) {
     ui.playlist_download_btn
         .set_sensitive(deps_ready && !state.probing && playlist_ready);
     ui.update_btn.set_sensitive(deps_ready && !state.updating);
-    ui.app_update_btn.set_sensitive(!state.checking_update);
+    ui.app_update_btn
+        .set_sensitive(!state.checking_update && !state.installing_update);
 }
 
 /// Текст строки зависимостей и подсказки (по версии yt-dlp и наличию FFmpeg).
@@ -926,22 +1027,59 @@ fn handle_msg(state: &SharedState, ui: &Rc<Ui>, msg: Msg) {
                 st.checking_update = false;
             }
             match result {
-                Ok(Some(tag)) => {
+                Ok(info) if yt::version_is_newer(&info.tag, CURRENT_VERSION) => {
+                    let tag = info.tag.clone();
+                    {
+                        let mut st = state.borrow_mut();
+                        st.update_ready = Some(info);
+                    }
+                    ui.app_update_btn
+                        .set_label(&format!("Установить NexoraGrab {tag}"));
                     set_status(
                         ui,
                         &format!(
-                            "Доступна новая версия NexoraGrab {tag} (установлена {CURRENT_VERSION}). Открываю страницу релиза…"
+                            "Доступна NexoraGrab {tag} (установлена {CURRENT_VERSION}). Нажмите кнопку «Установить…» ещё раз: файл скачается, контрольная сумма SHA-256 сверится, и только потом программа заменится."
                         ),
-                        StatusKind::Ok,
+                        StatusKind::Warn,
                     );
-                    open_with_xdg(Path::new(yt::RELEASES_PAGE_URL));
                 }
-                Ok(None) => {
+                Ok(_) => {
                     set_status(
                         ui,
                         &format!("Установлена актуальная версия NexoraGrab {CURRENT_VERSION}."),
                         StatusKind::Ok,
                     );
+                }
+                Err(message) => {
+                    set_status(ui, &message, StatusKind::Error);
+                }
+            }
+            refresh_controls(&state.borrow(), ui);
+        }
+        Msg::AppUpdateInstalled { result } => {
+            {
+                let mut st = state.borrow_mut();
+                st.installing_update = false;
+            }
+            match result {
+                Ok(tag) => {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.update_ready = None;
+                    }
+                    ui.app_update_btn.set_label("Обновления NexoraGrab");
+                    set_status(
+                        ui,
+                        &format!(
+                            "NexoraGrab {tag} установлено. Перезапустите программу, чтобы использовать новую версию."
+                        ),
+                        StatusKind::Ok,
+                    );
+                    let notification = gio::Notification::new("NexoraGrab обновлён");
+                    notification.set_body(Some(&format!(
+                        "Установлена версия {tag}. Перезапустите программу."
+                    )));
+                    ui.app.send_notification(Some("update-done"), &notification);
                 }
                 Err(message) => {
                     set_status(ui, &message, StatusKind::Error);
@@ -1048,6 +1186,7 @@ fn handle_msg(state: &SharedState, ui: &Rc<Ui>, msg: Msg) {
             }
         }
         Msg::TaskFinished { id, outcome } => {
+            let mut history_rec: Option<yt::HistoryRecord> = None;
             let was_running = {
                 let mut st = state.borrow_mut();
                 let was_running = st
@@ -1087,6 +1226,31 @@ fn handle_msg(state: &SharedState, ui: &Rc<Ui>, msg: Msg) {
                         }
                     }
                 }
+                if let Some(task) = st.tasks.iter().find(|t| t.id == id) {
+                    let state_name = match task.status {
+                        TaskStatus::Done => "done",
+                        TaskStatus::Failed => "failed",
+                        TaskStatus::Cancelled => "cancelled",
+                        _ => "",
+                    };
+                    if !state_name.is_empty() {
+                        let path_text = if task.status == TaskStatus::Done {
+                            task.file
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        } else {
+                            task.dir.to_string_lossy().into_owned()
+                        };
+                        history_rec = Some(yt::HistoryRecord {
+                            ts: yt::now_unix(),
+                            state: state_name.to_string(),
+                            title: task.title.clone(),
+                            url: yt::redact_url(&task.spec.url),
+                            path: path_text,
+                        });
+                    }
+                }
                 st.children.remove(&id);
                 st.cancels.remove(&id);
                 sync_row(&st, ui, id);
@@ -1095,8 +1259,28 @@ fn handle_msg(state: &SharedState, ui: &Rc<Ui>, msg: Msg) {
             if was_running {
                 scheduler(state, ui);
             }
+            if let Some(rec) = history_rec {
+                {
+                    let mut st = state.borrow_mut();
+                    st.history.push(rec.clone());
+                    if st.history.len() > yt::MAX_HISTORY_RECORDS {
+                        let excess = st.history.len() - yt::MAX_HISTORY_RECORDS;
+                        st.history.drain(..excess);
+                    }
+                }
+                if let Some(path) = history_path() {
+                    std::thread::spawn(move || {
+                        let _ = yt::append_history(&path, &rec);
+                    });
+                }
+                if ui.history_panel.is_visible() {
+                    let st = state.borrow();
+                    rebuild_history_rows(ui, &st.history);
+                }
+            }
         }
     }
+    refresh_tray(&state.borrow());
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,6 +1495,29 @@ fn build_ui(app: &Application, initial_url: Option<String>) -> ApplicationWindow
         "Проверить на GitHub, нет ли новой версии NexoraGrab",
     ));
     deps_row.append(&app_update_btn);
+    let history_btn = gtk4::Button::with_label("История");
+    history_btn.set_tooltip_text(Some("Показать историю завершённых загрузок"));
+    deps_row.append(&history_btn);
+
+    // Панель истории загрузок (показывается по кнопке «История»).
+    let history_list = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(4)
+        .build();
+    let history_scroll = gtk4::ScrolledWindow::builder()
+        .hexpand(true)
+        .child(&history_list)
+        .build();
+    history_scroll.set_min_content_height(120);
+    let history_clear_btn = gtk4::Button::with_label("Очистить историю");
+    history_clear_btn.set_halign(gtk4::Align::End);
+    let history_panel = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(6)
+        .visible(false)
+        .build();
+    history_panel.append(&history_scroll);
+    history_panel.append(&history_clear_btn);
 
     let tasks_heading = gtk4::Label::builder()
         .label("Очередь загрузок")
@@ -1349,6 +1556,7 @@ fn build_ui(app: &Application, initial_url: Option<String>) -> ApplicationWindow
     root.append(&status_label);
     root.append(&deps_row);
     root.append(&deps_hint);
+    root.append(&history_panel);
     root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
     root.append(&tasks_heading);
     root.append(&tasks_scroll);
@@ -1379,6 +1587,12 @@ fn build_ui(app: &Application, initial_url: Option<String>) -> ApplicationWindow
         ffmpeg: None,
         children: HashMap::new(),
         cancels: HashMap::new(),
+        history: history_path()
+            .map(|p| yt::load_history(&p))
+            .unwrap_or_default(),
+        update_ready: None,
+        installing_update: false,
+        tray: None,
     }));
 
     let ui = Rc::new(Ui {
@@ -1403,6 +1617,10 @@ fn build_ui(app: &Application, initial_url: Option<String>) -> ApplicationWindow
         deps_hint,
         update_btn,
         app_update_btn,
+        history_btn,
+        history_panel,
+        history_list,
+        history_clear_btn,
         tasks_box,
         concurrency_spin,
         tx,
@@ -1588,16 +1806,54 @@ fn build_ui(app: &Application, initial_url: Option<String>) -> ApplicationWindow
             });
         });
     }
-    // Кнопка «Обновления NexoraGrab».
+    // Кнопка «Обновления NexoraGrab»: первый клик — проверка,
+    // если доступна новая версия, второй клик — установка с проверкой SHA-256.
     {
         let state_c = state.clone();
         let ui_c = ui.clone();
         ui.app_update_btn.connect_clicked(move |_| {
-            {
-                let mut st = state_c.borrow_mut();
-                if st.checking_update {
+            let ready = {
+                let st = state_c.borrow();
+                if st.checking_update || st.installing_update {
                     return;
                 }
+                st.update_ready.clone()
+            };
+            if let Some(info) = ready {
+                let exe = match std::env::current_exe() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        set_status(
+                            &ui_c,
+                            &format!("Не удалось определить путь к программе: {e}"),
+                            StatusKind::Error,
+                        );
+                        return;
+                    }
+                };
+                {
+                    let mut st = state_c.borrow_mut();
+                    st.installing_update = true;
+                }
+                ui_c.app_update_btn
+                    .set_label("Скачивание и проверка обновления…");
+                set_status(
+                    &ui_c,
+                    "Скачиваем обновление и сверяем контрольную сумму SHA-256…",
+                    StatusKind::Info,
+                );
+                refresh_controls(&state_c.borrow(), &ui_c);
+                let work_dir = cache_dir()
+                    .unwrap_or_else(|| std::env::temp_dir().join("nexoragrab-update"));
+                let tx = ui_c.tx.clone();
+                std::thread::spawn(move || {
+                    let result = yt::install_update(&info, &exe, &work_dir);
+                    let _ = tx.send(Msg::AppUpdateInstalled { result });
+                });
+                return;
+            }
+            {
+                let mut st = state_c.borrow_mut();
                 st.checking_update = true;
             }
             set_status(
@@ -1608,9 +1864,43 @@ fn build_ui(app: &Application, initial_url: Option<String>) -> ApplicationWindow
             refresh_controls(&state_c.borrow(), &ui_c);
             let tx = ui_c.tx.clone();
             std::thread::spawn(move || {
-                let result = yt::check_for_update(CURRENT_VERSION);
+                let result = yt::fetch_latest_release();
                 let _ = tx.send(Msg::AppUpdateChecked { result });
             });
+        });
+    }
+    // Кнопка «История»: показать/скрыть панель с историей загрузок.
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        ui.history_btn.connect_clicked(move |_| {
+            if ui_c.history_panel.is_visible() {
+                ui_c.history_panel.set_visible(false);
+            } else {
+                {
+                    let st = state_c.borrow();
+                    rebuild_history_rows(&ui_c, &st.history);
+                }
+                ui_c.history_panel.set_visible(true);
+            }
+        });
+    }
+    // Кнопка «Очистить историю».
+    {
+        let state_c = state.clone();
+        let ui_c = ui.clone();
+        ui.history_clear_btn.connect_clicked(move |_| {
+            {
+                let mut st = state_c.borrow_mut();
+                st.history.clear();
+            }
+            if let Some(path) = history_path() {
+                std::thread::spawn(move || {
+                    let _ = yt::clear_history(&path);
+                });
+            }
+            rebuild_history_rows(&ui_c, &[]);
+            set_status(&ui_c, "История загрузок очищена.", StatusKind::Info);
         });
     }
     // Перетаскивание ссылки текстом в окно (например, из адресной строки браузера).
@@ -1708,6 +1998,12 @@ fn build_ui(app: &Application, initial_url: Option<String>) -> ApplicationWindow
     }
 
     refresh_controls(&state.borrow(), &ui);
+    // Иконка в трее (StatusNotifierItem); при отсутствии сессии D-Bus
+    // или watcher'а молча остаётся выключенной.
+    {
+        let mut st = state.borrow_mut();
+        st.tray = tray::init(&window);
+    }
     window.present();
     window
 }
